@@ -22,7 +22,7 @@ export default function Module4View({ onNavigate }) {
           onClick={() => onNavigate('module5')}
           className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-white font-black text-xs tracking-wider uppercase flex items-center space-x-2 shadow-lg shadow-amber-500/20 transition cursor-pointer shrink-0"
         >
-          <span>PASS OUTPUT TO MODULE 05 WIRELESS INTEL</span>
+          <span>PASS OUTPUT TO MODULE 05 AI RISK ENGINE</span>
           <ArrowRight className="w-4 h-4" />
         </button>
       </div>

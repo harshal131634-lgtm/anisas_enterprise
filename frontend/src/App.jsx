@@ -8,7 +8,6 @@ import Module3View from './components/Module3View';
 import Module4View from './components/Module4View';
 import Module5View from './components/Module5View';
 import Module6View from './components/Module6View';
-import Module7View from './components/Module7View';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('module4');
@@ -27,12 +26,10 @@ export default function App() {
       case 'module5':
         return <Module5View onNavigate={setActiveTab} />;
       case 'module6':
-        return <Module6View onNavigate={setActiveTab} />;
-      case 'module7':
       case 'topology':
       case 'dns':
       default:
-        return <Module7View onNavigate={setActiveTab} />;
+        return <Module6View onNavigate={setActiveTab} />;
     }
   };
 
@@ -63,7 +60,7 @@ export default function App() {
           <span className="text-[#00F0FF] font-bold">ANISAS ENTERPRISE CYBER SOC PLATFORM v3.0</span> · Autonomous Intelligence Engine
         </div>
         <div className="text-[11px] text-slate-500 mt-1 sm:mt-0">
-          Status: <span className="text-[#10B981] font-bold">🟢 ALL 7 MODULES SYNCHRONIZED</span>
+          Status: <span className="text-[#10B981] font-bold">🟢 ALL 6 MODULES SYNCHRONIZED</span>
         </div>
       </footer>
     </div>

@@ -162,7 +162,8 @@ def resolve_mac_and_oui(ip_str: str) -> Tuple[str, str]:
     # System ARP Table Fallback
     if mac_addr == "Unknown":
         try:
-            out = subprocess.check_output(["arp", "-a"], text=True, stderr=subprocess.DEVNULL)
+            _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            out = subprocess.check_output(["arp", "-a"], text=True, stderr=subprocess.DEVNULL, creationflags=_nw)
             for line in out.splitlines():
                 if clean_ip in line:
                     m = re.search(r'([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})', line)

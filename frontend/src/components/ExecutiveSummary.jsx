@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { Bot, ShieldAlert, AlertCircle, CheckCircle2, Cpu, Zap, ArrowRight } from 'lucide-react';
 
 export default function ExecutiveSummary({ summary }) {
-  const defaultSummary = summary || 'ANISAS AI Risk Engine evaluated target 187.245.231.228 (AS13999 - Mega Cable, S.A. de C.V.). The host is classified as a "SURVEILLANCE_CAMERA_NVR" running Linux 5.4.0 x86_64 / Nginx Edge Proxy with an overall Risk Score of 80/100 (CRITICAL Risk). Security Perimeter audit confirmed active protection via Direct Origin Access (No WAF Header on 187.245.231.228) (Security Score 41/100). Wireless Infrastructure Intelligence detected 2 Access Points enforcing WPA3-Enterprise authentication (Wireless Security Score 88/100).';
+  const defaultSummary = summary || 'ANISAS AI Risk Engine evaluated target 187.245.231.228 (AS13999 - Mega Cable, S.A. de C.V.). The host is classified as a "SURVEILLANCE_CAMERA_NVR" running Linux 5.4.0 x86_64 / Nginx Edge Proxy with an overall Risk Score of 80/100 (CRITICAL Risk). Security Perimeter audit confirmed active protection via Direct Origin Access (No WAF Header on 187.245.231.228) (Security Score 41/100).';
 
   const threats = [
     'Exposed Management Service on Port 80 (HTTP Plaintext Management Interface)',
@@ -30,7 +30,7 @@ export default function ExecutiveSummary({ summary }) {
           <h3 className="text-base font-extrabold tracking-tight text-slate-100 uppercase font-mono flex items-center space-x-2">
             <span>AI Risk Engine — Executive Summary</span>
             <span className="text-xs px-2.5 py-0.5 bg-purple-500/10 text-purple-300 border border-purple-500/30 rounded font-mono font-normal">
-              Module 06 Heuristics
+              Module 05 Heuristics
             </span>
           </h3>
           <p className="text-xs text-slate-400 font-mono">

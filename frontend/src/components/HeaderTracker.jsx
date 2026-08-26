@@ -1,5 +1,5 @@
 import React from 'react';
-import { Shield, Network, Lock, Eye, Wifi, Cpu, Layers, Share2, Server, Globe } from 'lucide-react';
+import { Shield, Network, Lock, Eye, Cpu, Layers, Share2, Server, Globe } from 'lucide-react';
 
 export default function HeaderTracker({ activeTab, onTabChange }) {
   const modules = [
@@ -7,9 +7,8 @@ export default function HeaderTracker({ activeTab, onTabChange }) {
     { id: 'module2', label: 'M02: Network Recon', sub: 'Recon', icon: Network, color: 'blue' },
     { id: 'module3', label: 'M03: Perimeter Intel', sub: 'Perimeter', icon: Lock, color: 'emerald' },
     { id: 'module4', label: 'M04: Surveillance & IoT', sub: 'IoT', icon: Eye, color: 'amber' },
-    { id: 'module5', label: 'M05: Wireless Intel', sub: 'Wireless', icon: Wifi, color: 'purple' },
-    { id: 'module6', label: 'M06: AI Risk Engine', sub: 'Engine', icon: Cpu, color: 'purple' },
-    { id: 'module7', label: 'M07: Unified SOC', sub: 'SOC', icon: Layers, color: 'teal' },
+    { id: 'module5', label: 'M05: AI Risk Engine', sub: 'Engine', icon: Cpu, color: 'purple' },
+    { id: 'module6', label: 'M06: Unified SOC', sub: 'SOC', icon: Layers, color: 'teal' },
   ];
 
   const extraTabs = [
@@ -98,7 +97,7 @@ export default function HeaderTracker({ activeTab, onTabChange }) {
         {/* Right Status Badge */}
         <div className="flex items-center space-x-3 font-mono text-xs">
           <div className="flex flex-col items-end">
-            <span className="text-[11px] font-bold text-cyan-400">Module 07 SOC Active</span>
+            <span className="text-[11px] font-bold text-cyan-400">Module 06 SOC Active</span>
             <div className="h-1.5 w-24 bg-[#0D1322] rounded-full overflow-hidden border border-[#1E293B] mt-1">
               <div className="h-full bg-gradient-to-r from-cyan-400 via-blue-500 to-purple-500 w-full animate-pulse"></div>
             </div>

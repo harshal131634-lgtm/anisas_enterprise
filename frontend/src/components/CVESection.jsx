@@ -29,7 +29,7 @@ export default function CVESection({ cves }) {
             <h3 className="text-sm font-bold tracking-wider text-slate-100 uppercase font-mono flex items-center space-x-2">
               <span>Vulnerability Correlations</span>
               <span className="text-[10px] px-2 py-0.5 bg-rose-500/10 text-rose-400 border border-rose-500/20 rounded font-normal font-mono">
-                M06 AI Correlation Engine
+                M05 AI Correlation Engine
               </span>
             </h3>
             <p className="text-xs text-slate-400 font-mono">

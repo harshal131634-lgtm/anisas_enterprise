@@ -120,5 +120,21 @@ class TestModule4Suite(unittest.TestCase):
         self.assertGreaterEqual(host1["surveillance"]["confidence"], 0.20)
         self.assertIn("evidence_status", host1["surveillance"])
 
+    def test_iot_assumption_multi_port_no_crash(self):
+        """Test Case: A host exposing several IoT-profile ports (e.g. 1883+9000+502)
+        must not raise IndexError in the port-assumption heuristic - regression for
+        the subnet sweep dropping hosts like 118.213.34.133 (only 3 of 5 shown)."""
+        from main import _assume_iot_from_ports
+        res = _assume_iot_from_ports([80, 443, 1883, 8000, 9000, 502, 4840])
+        self.assertIsNotNone(res)
+        self.assertTrue(res["isAssumed"])
+        self.assertIn("confidence", res)
+        self.assertGreater(res["confidence"], 0)
+        # Highest-confidence profile must win (1883 MQTT = 0.88 beats 502/4840/9000).
+        self.assertEqual(res["deviceCategory"], "IoT Gateway")
+        # Single-profile port list must still resolve normally.
+        res2 = _assume_iot_from_ports([554])
+        self.assertEqual(res2["deviceType"], "RTSP IP Camera")
+
 if __name__ == "__main__":
     unittest.main()

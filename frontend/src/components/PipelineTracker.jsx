@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { Network, ShieldCheck, Lock, Eye, Wifi, Cpu, Layers, CheckCircle2, Play, Activity } from 'lucide-react';
+import { Network, ShieldCheck, Lock, Eye, Cpu, Layers, CheckCircle2, Play, Activity } from 'lucide-react';
 
 export default function PipelineTracker({ activeModule = 'M03', onModuleClick, progress = 67 }) {
   const modules = [
@@ -8,9 +8,8 @@ export default function PipelineTracker({ activeModule = 'M03', onModuleClick, p
     { id: 'M02', label: 'Network Recon', desc: 'Ports & DNS', icon: ShieldCheck },
     { id: 'M03', label: 'Perimeter Intel', desc: 'WAF & HTTP', icon: Lock },
     { id: 'M04', label: 'IoT & Surveillance', desc: 'ONVIF & RTSP', icon: Eye },
-    { id: 'M05', label: 'Wireless Intel', desc: '802.11 & Auth', icon: Wifi },
-    { id: 'M06', label: 'AI Risk Engine', desc: 'CVE Heuristics', icon: Cpu },
-    { id: 'M07', label: 'Unified SOC', desc: 'Topology Graph', icon: Layers },
+    { id: 'M05', label: 'AI Risk Engine', desc: 'CVE Heuristics', icon: Cpu },
+    { id: 'M06', label: 'Unified SOC', desc: 'Topology Graph', icon: Layers },
   ];
 
   const getModuleStatus = (mId) => {
@@ -37,7 +36,7 @@ export default function PipelineTracker({ activeModule = 'M03', onModuleClick, p
               Reconnaissance Pipeline Tracker
             </h3>
             <p className="text-xs text-slate-400">
-              Sequential 7-Module Autonomous Intelligence Flow
+              Sequential 6-Module Autonomous Intelligence Flow
             </p>
           </div>
         </div>
@@ -56,7 +55,7 @@ export default function PipelineTracker({ activeModule = 'M03', onModuleClick, p
       </div>
 
       {/* Pipeline Stepper Nodes */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 mb-6 relative">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-6 relative">
         {modules.map((m, idx) => {
           const status = getModuleStatus(m.id);
           const Icon = m.icon;

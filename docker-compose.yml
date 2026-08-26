@@ -40,11 +40,11 @@ services:
     container_name: anisas-ai-service
     restart: always
     ports:
-      - "8000:8000"
+      - "9000:9000"
     environment:
-      - PORT=8000
+      - PORT=9000
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:9000/health"]
       interval: 10s
       timeout: 5s
       retries: 3
@@ -61,7 +61,7 @@ services:
       - PORT=5000
       - DATABASE_URL=postgresql://anisas:anisas_secure_password@postgres:5432/anisas_db?schema=public
       - REDIS_URL=redis://redis:6379
-      - AI_SERVICE_URL=http://ai-service:8000
+      - AI_SERVICE_URL=http://ai-service:9000
       - JWT_SECRET=anisas_enterprise_super_secret_jwt_key_2026
     depends_on:
       postgres:

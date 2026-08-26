@@ -14,8 +14,7 @@ export default function LiveTerminal() {
     { time: '19:19:15', module: 'M04', msg: 'IoT Fingerprint Match: Hikvision DS-2CD2143G0-I NVR Camera detected', type: 'warn' },
     { time: '19:19:16', module: 'M04', msg: 'ONVIF Stream URLs bound: rtsp://187.245.231.228:554/Streaming/Channels/101', type: 'info' },
     { time: '19:19:16', module: 'M04', msg: 'CVE Match: CVE-2021-36260 (CVSS 9.8 CRITICAL) Command Injection', type: 'error' },
-    { time: '19:19:17', module: 'M05', msg: 'Wireless Recon: 2 APs detected (Mega-Corp-Secure WPA3-Enterprise 98.5%)', type: 'success' },
-    { time: '19:19:18', module: 'M06', msg: 'XGBoost Risk Classifier evaluated Overall Risk Score: 80/100 (CRITICAL)', type: 'error' },
+    { time: '19:19:18', module: 'M05', msg: 'XGBoost Risk Classifier evaluated Overall Risk Score: 80/100 (CRITICAL)', type: 'error' },
   ]);
 
   const bottomRef = useRef(null);
@@ -27,7 +26,7 @@ export default function LiveTerminal() {
         { module: 'M02', msg: 'Google DoH resolved PTR reverse DNS: customer-TGZ-MCA-231.megacable.net', type: 'info' },
         { module: 'M03', msg: 'WAF Rule Check: Cloudflare / Akamai signatures unassigned (Direct Origin)', type: 'warn' },
         { module: 'M04', msg: 'RTSP H.264 HEVC stream codec handshake established (4K 30fps)', type: 'success' },
-        { module: 'M06', msg: 'AI Vision Interface Model classified console: CCTV_CAMERA_ADMIN_PANEL (97.6%)', type: 'info' },
+        { module: 'M05', msg: 'AI Vision Interface Model classified console: CCTV_CAMERA_ADMIN_PANEL (97.6%)', type: 'info' },
       ];
       const randomItem = msgs[Math.floor(Math.random() * msgs.length)];
       const now = new Date().toLocaleTimeString('en-US', { hour12: false });

@@ -38,7 +38,7 @@ export default function Module1View({ onNavigate }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center space-x-2 text-[#00F0FF] font-bold uppercase tracking-wider">
             <Crosshair className="w-4 h-4 text-[#00F0FF]" />
-            <span>Target Input • Single Entry Trigger (Runs M01 → M02 → M03 → M04 → M05 → M06 → M07)</span>
+            <span>Target Input • Single Entry Trigger (Runs M01 → M02 → M03 → M04 → M05 → M06)</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

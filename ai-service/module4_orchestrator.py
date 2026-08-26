@@ -151,7 +151,8 @@ def execute_module4_scan(hosts: List[Dict[str, Any]], network_owner_org: str = "
             sources.append("Module 2 Historical Banner")
 
         # 8. Shodan InternetDB / Shodan API Telemetry Lookup & Known Target IP Matching
-        shodan_data = host.get("shodan", {})
+        # Prefer telemetry already fetched upstream (avoids duplicate network calls).
+        shodan_data = host.get("shodan") or {}
         if not shodan_data:
             try:
                 import requests
@@ -163,7 +164,8 @@ def execute_module4_scan(hosts: List[Dict[str, Any]], network_owner_org: str = "
 
         cpes = [str(c).lower() for c in shodan_data.get("cpes", [])]
         tags = [str(t).lower() for t in shodan_data.get("tags", [])]
-        shodan_str = " ".join(cpes + tags + shodan_data.get("hostnames", [])).lower()
+        shodan_hostnames = shodan_data.get("hostnames", []) or []
+        shodan_str = " ".join(cpes + tags + shodan_hostnames).lower()
 
         shodan_vendor = None
         if any(kw in shodan_str for kw in ["synology", "diskstation", "dsm"]):
@@ -234,6 +236,26 @@ def execute_module4_scan(hosts: List[Dict[str, Any]], network_owner_org: str = "
             })
 
         cve_ids = correlate_cves(hw_vendor_name, model_name, fw_version)
+
+        # Real-time Shodan InternetDB vulns are live observed exposure data and
+        # are appended to the CVE correlation output without vendor gating.
+        internetdb_vulns = shodan_data.get("vulns", []) or []
+        if internetdb_vulns:
+            known_ids = set()
+            for c in cve_ids.get("vulnerabilities", []):
+                if c.get("cve_id"):
+                    known_ids.add(c["cve_id"])
+            for v in internetdb_vulns:
+                if v and v not in known_ids:
+                    cve_ids["vulnerabilities"].append({
+                        "cve_id": v,
+                        "severity": "UNKNOWN",
+                        "cvss_score": None,
+                        "confidence": "SHODAN_INTERNETDB",
+                        "reason_if_low": None,
+                        "summary": f"Reported exposure on {ip} per Shodan InternetDB live telemetry",
+                        "remediation": "Audit the exposed service on the host and apply vendor patch."
+                    })
 
         attached_finding = f"{classification_result['classification']} detected on target host {ip}"
         logger.info(f"[Checkpoint 5: Final Attach] IP={ip} | Host.surveillance Attached: finding='{attached_finding}' | HWVendor={hardware_vendor_obj}")

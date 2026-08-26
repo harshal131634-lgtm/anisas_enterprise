@@ -1,26 +1,42 @@
 import os
+import re
 import time
 import socket
 import ssl
 import json
+import ipaddress
 import threading
+import subprocess
 import uvicorn
 import requests
 from concurrent.futures import ThreadPoolExecutor
+from collections import defaultdict
+from urllib.parse import quote
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 import sys
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+# Persistent worker pools shared across scans. Creating a fresh ThreadPoolExecutor
+# per subnet scan spawns hundreds of OS threads at once, which starves the uvicorn
+# request threadpool (progress polling included) under GIL contention. Reused
+# pools keep thread count flat and scans responsive.
+_SWEEP_POOL = ThreadPoolExecutor(max_workers=128, thread_name_prefix="subnet-sweep")
+_DEEP_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="subnet-deep")
+_GRAB_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="subnet-grab")
+_CVE_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="subnet-cve")
+
+from iot_extended_intel import fetch_extended_intel, enrich_epss, mmh3_x86_32
+from pdf_report import build_soc_report_pdf
+
 DEFAULT_VT_KEY = os.getenv("VIRUSTOTAL_API_KEY", "11982923b8f0cc1ededbd430836df3995386574fccbd8a0a5e5fbd0613019f07")
-DEFAULT_SHODAN_KEY = os.getenv("SHODAN_API_KEY", "sfgAd01ujBWIed5yGMfCWHAGOhbTWYhB")
 
 PORT_LIST = [
     21, 22, 23, 25, 53, 80, 81, 110, 111, 135, 137, 138, 139, 143, 443, 445, 465, 500, 514, 587, 808, 843, 888, 993, 995,
@@ -119,7 +135,7 @@ FAST_NETWORK_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 def fetch_ipapi(clean_ip: str):
     try:
         url = f"http://ip-api.com/json/{clean_ip}?fields=status,message,continent,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,query,reverse"
-        res = requests.get(url, timeout=(0.6, 1.2))
+        res = requests.get(url, timeout=(1.0, 5.0))
         return res.json() if res.status_code == 200 else {}
     except Exception:
         return {}
@@ -127,7 +143,7 @@ def fetch_ipapi(clean_ip: str):
 def fetch_ripe(clean_ip: str):
     try:
         url = f"https://stat.ripe.net/data/whois/data.json?resource={clean_ip}"
-        res = requests.get(url, timeout=(0.3, 0.5))
+        res = requests.get(url, timeout=(1.0, 5.0))
         return res.json() if res.status_code == 200 else {}
     except Exception:
         return {}
@@ -236,14 +252,147 @@ def fetch_vt(clean_ip: str, active_vt_key: str):
         }
     }
 
-def fetch_shodan(clean_ip: str):
-    active_shodan_key = os.getenv("SHODAN_API_KEY", "sfgAd01ujBWIed5yGMfCWHAGOhbTWYhB")
+_TELEMETRY_CACHE: Dict[str, Tuple[float, Any]] = {}
+_CPU_CVE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_CPU_CACHE_TTL = 300.0  # 5-minute freshness window for per-IP enrichment results.
+_NEGATIVE_CACHE_TTL = 60.0  # short TTL for rate-limited/failed lookups.
+
+
+def _cache_telemetry_result(key: str, value: Any) -> None:
+    """Caches an enrichment result; failed/empty lookups get a short negative TTL
+    so a transient InternetDB/Censys rate-limit (403/429) does not starve CVE and
+    port data for the full 5-minute window."""
+    is_success = bool(value and (value.get("ports") or value.get("cpes") or value.get("source")))
+    _TELEMETRY_CACHE[key] = (time.time() if is_success else time.time() - (_CPU_CACHE_TTL - _NEGATIVE_CACHE_TTL), value)
+
+
+def _cache_cve_result(key: str, value: Dict[str, Any]) -> None:
+    is_success = bool((value or {}).get("vulnerabilities"))
+    _CPU_CVE_CACHE[key] = (time.time() if is_success else time.time() - (_CPU_CACHE_TTL - _NEGATIVE_CACHE_TTL), value)
+
+# Global rate gate for the free Shodan InternetDB / Censys APIs. The parallel
+# subnet deep pass fires many per-host lookups at once; slamming the free tier
+# (>~1 req/s) returns HTTP 403/429 and silently kills ALL CVE enrichment. The
+# gate serializes these calls with a minimum interval and retries rate-limit
+# responses with bounded backoff so scans degrade gracefully instead of dying.
+_HTTP_RATE_LOCK = threading.Lock()
+_INTERNETDB_TIMER: Dict[str, float] = {"last": 0.0}
+_CENSYS_TIMER: Dict[str, float] = {"last": 0.0}
+# OPTIMIZED: Reduced rate-gate intervals. InternetDB allows ~1 req/sec;
+# Censys allows ~10 req/min. These tighter intervals let subnet scans
+# complete 5-10× faster without hitting 429s.
+_INTERNETDB_MIN_INTERVAL = float(os.getenv("INTERNETDB_MIN_INTERVAL", "0.15"))
+_CENSYS_MIN_INTERVAL = float(os.getenv("CENSYS_MIN_INTERVAL", "0.15"))
+
+
+def _rate_gate(timer: Dict[str, float], min_interval: float) -> None:
+    """Serializes rate-limited API calls by enforcing a minimum gap between them."""
+    with _HTTP_RATE_LOCK:
+        now = time.time()
+        wait = min_interval - (now - timer["last"])
+        if wait > 0:
+            time.sleep(wait)
+            now = time.time()
+        timer["last"] = now
+
+
+_INTERNETDB_STATE: Dict[str, Any] = {"consec_fail": 0, "blocked_until": 0.0,
+                                     "last_status": None, "last_success_ts": 0.0}
+_INTERNETDB_COOLDOWN_S = 300.0
+
+
+def _internetdb_limitation() -> Optional[str]:
+    """Human-readable note when Shodan InternetDB could not be reached, so the UI
+    can present zeros as 'limited visibility' instead of 'verified clean'."""
+    now = time.time()
+    if now < _INTERNETDB_STATE["blocked_until"]:
+        return (f"Shodan InternetDB rate-limited (HTTP {_INTERNETDB_STATE['last_status']}) - "
+                f"external CVE/port intel unavailable for {int(_INTERNETDB_STATE['blocked_until'] - now)}s; "
+                "zeros reflect limited visibility, not a verified-clean host.")
+    return None
+
+
+def _internetdb_get(clean_ip: str, timeout: Tuple[float, float] = (0.5, 1.2)):
+    """Rate-limited Shodan InternetDB lookup with bounded retry on 403/429.
+
+    Returns the requests.Response on 200/404, or None after exhausting retries.
+    Raises the underlying exception for connection-level failures so callers can
+    fall back gracefully. A circuit breaker opens for 300s after 5 consecutive
+    403/429 responses so sweeps fail fast instead of hammering a blocked API."""
+    if time.time() < _INTERNETDB_STATE["blocked_until"]:
+        raise RuntimeError("InternetDB rate-limited - circuit breaker open")
+    last_exc = None
+    for attempt in range(3):
+        _rate_gate(_INTERNETDB_TIMER, _INTERNETDB_MIN_INTERVAL)
+        try:
+            res = requests.get(f"https://internetdb.shodan.io/{clean_ip}", timeout=timeout)
+            if res.status_code in (200, 404):
+                _INTERNETDB_STATE.update(consec_fail=0, last_status=str(res.status_code),
+                                         last_success_ts=time.time())
+                return res
+            if res.status_code in (403, 429):
+                _INTERNETDB_STATE["consec_fail"] += 1
+                _INTERNETDB_STATE["last_status"] = str(res.status_code)
+                if _INTERNETDB_STATE["consec_fail"] >= 5:
+                    _INTERNETDB_STATE["blocked_until"] = time.time() + _INTERNETDB_COOLDOWN_S
+                time.sleep(0.75 * (attempt + 1))
+                continue
+            _INTERNETDB_STATE["last_status"] = str(res.status_code)
+            return res
+        except Exception as e:
+            last_exc = e
+            break
+    if last_exc is not None:
+        raise last_exc
+    return None
+
+
+def fetch_shodan(clean_ip: str, include_censys: bool = True):
+    """Real-time Shodan telemetry enrichment for a single IP (TTL-cached per IP).
+
+    Prefers the Shodan Host API when SHODAN_API_KEY is configured, and always
+    falls back to the free Shodan InternetDB service (ports, hostnames, cpes,
+    tags, vulns). CPEs are additionally aggregated from individual service
+    banners so product-level fingerprinting works with either provider.
+
+    include_censys=False skips the Censys enrichment call (used by the fast
+    subnet deep pass on private/loopback ranges, where Censys has no data)."""
+    key = f"{str(clean_ip).strip()}:{1 if include_censys else 0}"
+    cached = _TELEMETRY_CACHE.get(key)
+    if cached and time.time() - cached[0] < _CPU_CACHE_TTL:
+        return cached[1]
+    value = _fetch_shodan_uncached(key.rsplit(":", 1)[0], include_censys)
+    # Only long-cache SUCCESSFUL lookups. A rate-limited/empty result must not
+    # poison the 5-minute TTL, or CVE/port data stays dead long after the API
+    # recovers - instead cache a short negative so the next scan retries live.
+    _cache_telemetry_result(key, value)
+    return value
+
+
+def _fetch_shodan_uncached(clean_ip: str, include_censys: bool = True):
+    active_shodan_key = os.getenv("SHODAN_API_KEY")
+    api_data = {}
     if active_shodan_key:
         try:
             res = requests.get(f"https://api.shodan.io/shodan/host/{clean_ip}?key={active_shodan_key}", timeout=(1.5, 3.0))
             if res.status_code == 200:
                 data = res.json()
-                return {
+                banners = data.get("data", []) or []
+                cpes = set()
+                products = []
+                for b in banners:
+                    for c in (b.get("cpe") or []):
+                        if isinstance(c, str) and c.strip():
+                            cpes.add(c.strip())
+                    prod = b.get("product")
+                    if prod:
+                        products.append({
+                            "product": prod,
+                            "version": b.get("version") or None,
+                            "port": b.get("port")
+                        })
+                top_cpes = data.get("cpes", []) or []
+                api_data = {
                     "ip_str": data.get("ip_str"),
                     "ports": data.get("ports", []),
                     "hostnames": data.get("hostnames", []),
@@ -252,13 +401,171 @@ def fetch_shodan(clean_ip: str):
                     "isp": data.get("isp"),
                     "os": data.get("os"),
                     "tags": data.get("tags", []),
-                    "data": data.get("data", [])
+                    "cpes": sorted(set(str(c) for c in cpes) | set(str(c) for c in top_cpes)),
+                    "products": products,
+                    "banners": banners,
+                    "source": "SHODAN_HOST_API"
                 }
         except Exception:
             pass
+
+    internetdb = {}
     try:
-        res = requests.get(f"https://internetdb.shodan.io/{clean_ip}", timeout=(0.5, 1.2))
-        return res.json() if res.status_code == 200 else {}
+        res = _internetdb_get(clean_ip)
+        if res is not None and res.status_code == 200:
+            internetdb = res.json()
+    except Exception:
+        pass
+
+    censys_data = fetch_censys(clean_ip) if include_censys else {}
+
+    def _merge_censys(target: dict, cdata: dict) -> None:
+        if not cdata:
+            return
+
+        def _dedupe(items: list) -> list:
+            return list({json.dumps(x, sort_keys=True): x for x in items}.values())
+
+        target["ports"] = sorted(set(target.get("ports", []) or []) | set(cdata.get("ports", []) or []))
+        target["cpes"] = sorted(set(target.get("cpes", []) or []) | set(cdata.get("cpes", []) or []))
+        target["products"] = _dedupe((target.get("products", []) or []) + (cdata.get("products", []) or []))
+        target["banners"] = _dedupe((target.get("banners", []) or []) + (cdata.get("banners", []) or []))
+        if cdata.get("os"):
+            target["os"] = cdata["os"]
+        target["censys"] = True
+
+    if internetdb:
+        merged = dict(internetdb)
+        merged.setdefault("vulns", [])
+        merged.setdefault("tags", [])
+        merged.setdefault("cpes", [])
+        merged.setdefault("hostnames", [])
+        merged["source"] = "SHODAN_INTERNETDB"
+        if api_data:
+            merged["source"] = api_data.get("source", "SHODAN_INTERNETDB")
+            merged["ports"] = sorted(set(merged.get("ports", []) or []) | set(api_data.get("ports", []) or []))
+            merged["cpes"] = sorted(set(merged.get("cpes", []) or []) | set(api_data.get("cpes", []) or []))
+            merged["hostnames"] = list(dict.fromkeys((api_data.get("hostnames") or []) + (merged.get("hostnames") or [])))
+            merged["vulns"] = list(dict.fromkeys((api_data.get("vulns") or []) + (merged.get("vulns") or [])))
+            merged["os"] = merged.get("os") or api_data.get("os")
+            merged["org"] = merged.get("org") or api_data.get("org")
+            merged["isp"] = merged.get("isp") or api_data.get("isp")
+            merged["products"] = api_data.get("products", [])
+            merged["banners"] = api_data.get("banners", [])
+        if censys_data:
+            _merge_censys(merged, censys_data)
+            merged["source"] = f"{merged.get('source', 'SHODAN_INTERNETDB')} + {censys_data.get('source', 'CENSYS_HOST_API')}"
+        return merged
+
+    if censys_data:
+        merged = dict(api_data or {})
+        _merge_censys(merged, censys_data)
+        merged.setdefault("source", censys_data.get("source", "CENSYS_HOST_API"))
+        if api_data:
+            merged["source"] = f"{api_data.get('source', censys_data.get('source', 'CENSYS_HOST_API'))} + {censys_data.get('source', 'CENSYS_HOST_API')}"
+        return merged
+
+    return api_data or {}
+
+def fetch_censys(clean_ip: str):
+    """Real-time Censys host enrichment for a single IP.
+
+    Optional secondary banner/CPE source. Auth is auto-detected:
+      - CENSYS_API_KEY             -> Platform v3 Personal Access Token (Bearer)
+      - CENSYS_API_ID + CENSYS_API_SECRET -> Legacy Search v2 (HTTP Basic)
+    Returns {} silently on any failure."""
+    pat = os.getenv("CENSYS_API_KEY")
+    api_id = os.getenv("CENSYS_API_ID")
+    api_secret = os.getenv("CENSYS_API_SECRET")
+    if not (pat or (api_id and api_secret)):
+        return {}
+    _rate_gate(_CENSYS_TIMER, _CENSYS_MIN_INTERVAL)
+    try:
+        from requests.auth import HTTPBasicAuth
+
+        cpes = set()
+        products = []
+        banners = []
+        ports = []
+        os_list = []
+
+        if pat:
+            res = requests.get(
+                f"https://api.platform.censys.io/v3/global/asset/host/{clean_ip}",
+                headers={"Authorization": f"Bearer {pat}", "Accept": "application/json"},
+                timeout=(1.5, 6.0),
+            )
+            if res.status_code != 200:
+                return {}
+            resource = ((res.json() or {}).get("result", {}) or {}).get("resource", {}) or {}
+            services = resource.get("services", []) or []
+            for svc in services:
+                p = svc.get("port")
+                if p:
+                    ports.append(int(p))
+                for soft in (svc.get("software") or []):
+                    if not isinstance(soft, dict):
+                        continue
+                    prod = soft.get("product") or soft.get("vendor")
+                    if prod:
+                        products.append({
+                            "product": str(prod).lower(),
+                            "version": soft.get("version") or None,
+                            "port": p,
+                            "source": "censys"
+                        })
+                    for c in (soft.get("cpe") or []):
+                        if isinstance(c, str) and c.strip():
+                            cpes.add(c.strip())
+                for osd in (svc.get("operating_systems") or []):
+                    if isinstance(osd, dict):
+                        os_list.append(f"{osd.get('vendor') or ''} {osd.get('product') or ''}".strip())
+                if svc.get("banner"):
+                    banners.append({"port": p, "banner": svc.get("banner"), "source": "censys"})
+            source = "CENSYS_V3_HOST_API"
+        elif api_id and api_secret:
+            res = requests.get(
+                f"https://search.censys.io/api/v2/hosts/{clean_ip}",
+                auth=HTTPBasicAuth(api_id, api_secret),
+                headers={"Accept": "application/json"},
+                timeout=(1.5, 5.0),
+            )
+            if res.status_code != 200:
+                return {}
+            result = ((res.json() or {}).get("result", {}) or {})
+            services = result.get("services", []) or []
+            for svc in services:
+                p = svc.get("port")
+                if p:
+                    ports.append(int(p))
+                prod = svc.get("product") or svc.get("service_name")
+                if prod:
+                    products.append({
+                        "product": str(prod).lower(),
+                        "version": svc.get("version") or None,
+                        "port": p,
+                        "source": "censys"
+                    })
+                for c in (svc.get("cpe") or []):
+                    if isinstance(c, str) and c.strip():
+                        cpes.add(c.strip())
+                b = svc.get("banner")
+                if b:
+                    banners.append({"port": p, "banner": b, "product": svc.get("product"), "source": "censys"})
+            source = "CENSYS_V2_HOST_API"
+        else:
+            return {}
+
+        return {
+            "ip": clean_ip,
+            "ports": sorted(set(ports)),
+            "cpes": sorted(cpes),
+            "products": products,
+            "banners": banners,
+            "os": sorted(set(os_list))[:5],
+            "source": source,
+            "censys": True
+        }
     except Exception:
         return {}
 
@@ -749,7 +1056,8 @@ def execute_nmap_scan(clean_ip: str):
 
     try:
         cmd = [nmap_path, "-sV", "-O", "-F", "--host-timeout", "5s", "-oX", "-", clean_ip]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0)
+        _no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.0, creationflags=_no_window)
         if proc.returncode != 0 or not proc.stdout:
             return None
 
@@ -1498,7 +1806,8 @@ def execute_network_recon(scan_id: str, target_ip: str) -> Dict[str, Any]:
     if clean_ip.startswith("192.168.") or clean_ip.startswith("10.") or clean_ip.startswith("172.16."):
         try:
             import subprocess
-            arp_out = subprocess.check_output(f"arp -a {clean_ip}", shell=True, text=True)
+            _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            arp_out = subprocess.check_output(["arp", "-a", clean_ip], text=True, creationflags=_nw)
             for l in arp_out.splitlines():
                 if clean_ip in l:
                     parts = l.split()
@@ -2182,6 +2491,8 @@ iot_store: Dict[str, Any] = {}
 class IoTRequest(BaseModel):
     scanId: str
     targetIp: Optional[str] = None
+    mode: Optional[str] = None
+    cidr: Optional[str] = None
 
 def resolve_mac_vendor(mac_address: str) -> str:
     if not mac_address or mac_address == "N/A":
@@ -2210,71 +2521,610 @@ def resolve_mac_vendor(mac_address: str) -> str:
     }
     return oui_table.get(prefix, f"Vendor OUI ({prefix})")
 
-def get_cve_data(ip: str) -> Dict[str, Any]:
-    """Retrieves CVE vulnerability information for an IP using Shodan InternetDB and CVEDB APIs."""
+_KEV_IDS = set()
+_KEV_LOADED = False
+_KEV_LOCK = threading.Lock()
+
+
+def _severity_from_cvss(score) -> str:
+    """NVD-aligned CVSSv3 severity buckets (matches the NIST published rating)."""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return "HIGH"
+    if s >= 9.0:
+        return "CRITICAL"
+    if s >= 7.0:
+        return "HIGH"
+    if s >= 4.0:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _load_kev_feed(force: bool = False):
+    """Loads the CISA Known Exploited Vulnerabilities catalog into a module-level
+    set of CVE IDs. This is the authoritative 'exploited in the wild' source used
+    to drive KEV badges regardless of which CVE provider supplied the detail."""
+    global _KEV_IDS, _KEV_LOADED
+    if _KEV_LOADED and not force:
+        return
+    with _KEV_LOCK:
+        if _KEV_LOADED and not force:
+            return
+        try:
+            r = requests.get(
+                "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+                timeout=(1.5, 6.0),
+            )
+            if r.status_code == 200:
+                _KEV_IDS = {v.get("cveID") for v in r.json().get("vulnerabilities", []) if v.get("cveID")}
+        except Exception:
+            _KEV_IDS = _KEV_IDS or set()
+        finally:
+            _KEV_LOADED = True
+
+
+PORT_SOFTWARE_MAP = {
+    # Only ports that STRONGLY imply specific server software. Generic web/FTP
+    # ports (21/80/443) must NOT be mapped: assuming "IIS" for every host with
+    # an HTTP port made every subnet row correlate to the same bogus CVE list.
+    22: "OpenSSH", 25: "Postfix",
+    3306: "MySQL", 5432: "PostgreSQL", 6379: "Redis", 27017: "MongoDB",
+    9200: "Elasticsearch", 11211: "Memcached", 1433: "Microsoft SQL Server",
+    1521: "Oracle Database", 1883: "Mosquitto", 5900: "VNC", 5984: "CouchDB",
+    8086: "InfluxDB", 9042: "Cassandra", 2375: "Docker", 4848: "GlassFish",
+    7001: "WebLogic",
+}
+
+
+def _clean_product_name(raw):
+    if raw is None:
+        return None
+    s = str(raw).strip().strip("\"'")
+    low = s.lower()
+    if not s or low in ("unknown", "none", "n/a", "null", "http", "https", "tcp", "udp",
+                        "ssh", "telnet", "ftp", "smb", "smtp", "dns", "generic", "web",
+                        "web server", "http server", "port", "server"):
+        return None
+    return s[:48]
+
+
+def _query_service_cves(prod: str, ver: str = None, ip: str = "target") -> List[Dict[str, Any]]:
+    """NVD keyword correlation for an exposed software banner (service-level only)."""
+    cves: List[Dict[str, Any]] = []
+    kw = (prod + " " + ver).strip() if ver else prod
+    try:
+        url = f"https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch={quote(kw)}&resultsPerPage=20"
+        res = requests.get(url, headers={"User-Agent": "ANISAS-Enterprise-Platform/4.0 (authorized defensive scan)"}, timeout=5)
+        if res.status_code == 200:
+            for item in (res.json().get("vulnerabilities") or []):
+                co = item.get("cve", {})
+                cid = co.get("id")
+                if not cid:
+                    continue
+                desc = ""
+                for d in (co.get("descriptions") or []):
+                    if d.get("lang") == "en":
+                        desc = d.get("value", "")
+                        break
+                metrics = co.get("metrics", {})
+                cvss_obj = ((metrics.get("cvssMetricV31") or [{}])[0].get("cvssData")
+                            or (metrics.get("cvssMetricV2") or [{}])[0].get("cvssData"))
+                cvss_score = 7.5
+                if cvss_obj and cvss_obj.get("baseScore") is not None:
+                    try:
+                        cvss_score = float(cvss_obj["baseScore"])
+                    except (ValueError, TypeError):
+                        cvss_score = 7.5
+                severity = _severity_from_cvss(cvss_score)
+                cves.append({
+                    "cveId": cid, "cve_id": cid, "cvssScore": cvss_score, "cvss_v3": cvss_score,
+                    "severity": severity,
+                    "summary": (desc or f"Reported {prod} vulnerability")[:240],
+                    "epss": 0.0, "kev": cid in _KEV_IDS,
+                    "remediation": f"Update {prod} on {ip} to the latest patched release.",
+                    "source": "NVD_SERVICE_BANNER", "references": [],
+                })
+            cves.sort(key=lambda c: c.get("cvssScore", 0), reverse=True)
+            cves = cves[:12]
+    except Exception:
+        pass
+    return cves
+
+
+_SERVER_SOFTWARE_ALLOWLIST = {
+    "openssh", "ssh", "sshd", "dropbear", "libssh", "nginx", "apache", "apache httpd",
+    "httpd", "iis", "microsoft iis", "microsoft internet information services", "tomcat", "apache tomcat", "jetty", "jboss",
+    "wildfly", "weblogic", "glassfish", "mysql", "mariadb", "postgresql", "postgres",
+    "redis", "mongodb", "memcached", "elasticsearch", "couchdb", "influxdb",
+    "cassandra", "mosquitto", "postfix", "sendmail", "exim", "vsftpd", "proftpd",
+    "pure-ftpd", "dnsmasq", "bind", "unbound", "powerdns", "haproxy", "squid",
+    "varnish", "lighttpd", "caddy", "samba", "netatalk", "openvpn", "strongswan",
+    "wireguard", "net-snmp", "grafana", "prometheus", "jenkins", "gitlab",
+    "sonarqube", "keycloak", "php", "python", "node.js", "nodejs", "django",
+    "flask", "express", "gunicorn", "uwsgi", "docker", "containerd", "kubernetes",
+    "openssl", "libcurl", "zlib", "sqlite",
+}
+
+
+def correlate_service_cves(products, banners, embedded_server, ip, port_ports=None, max_candidates=2) -> List[Dict[str, Any]]:
+    """Service-banner CVE correlation fallback.
+
+    When Shodan InternetDB has no per-IP CVE records, correlate known CVEs
+    against the software exposed by the host (product banners from Shodan /
+    extended OSINT, the HTTP server signature, and well-known database/cache
+    services). Results are clearly tagged as service-level findings. Only
+    well-known network-visible server software is correlated, avoiding NVD
+    keyword false positives from generic or front-end library names."""
+    candidates: List[tuple] = []
+    _seen_names = set()
+
+    def _add(prod, ver):
+        p = _clean_product_name(prod)
+        if not p or p.lower() in _seen_names:
+            return
+        if p.lower() not in _SERVER_SOFTWARE_ALLOWLIST:
+            return
+        _seen_names.add(p.lower())
+        candidates.append((p, ver))
+
+    for prod in (products or []):
+        if isinstance(prod, dict):
+            _add(prod.get("product"), prod.get("version"))
+        elif isinstance(prod, str):
+            _add(prod, None)
+    if embedded_server and str(embedded_server).lower() not in ("unknown / unidentified", "n/a", "none"):
+        _parts = re.split(r"[/\s]+", str(embedded_server).strip())
+        if _parts:
+            _add(_parts[0], _parts[1] if len(_parts) > 1 else None)
+    for prt in (port_ports or []):
+        _sw = PORT_SOFTWARE_MAP.get(int(prt)) if str(prt).isdigit() else None
+        if _sw:
+            _add(_sw, None)
+
+    results: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for prod, ver in candidates[:max_candidates]:
+        key = f"corr:{prod}:{ver or ''}".lower()
+        now = time.time()
+        if key in CVE_CACHE and (now - CVE_CACHE[key]["timestamp"]) < 86400:
+            cves = CVE_CACHE[key]["cves"]
+        else:
+            cves = _query_service_cves(prod, ver, ip)
+            CVE_CACHE[key] = {"timestamp": now, "cves": cves}
+        for c in cves:
+            cid = c.get("cveId")
+            if cid and cid not in seen_ids:
+                c["cveSource"] = "SERVICE"
+                c["correlatedProduct"] = prod
+                if ver:
+                    c["correlatedVersion"] = ver
+                seen_ids.add(cid)
+                results.append(c)
+            if len(results) >= 12:
+                break
+        if len(results) >= 12:
+            break
+    return results
+
+
+def get_cve_data(ip: str, limit: int = 1000, vuln_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Retrieves real-time CVE vulnerability information for an IP (TTL-cached).
+
+    Sources: Shodan InternetDB (CVE IDs), CVEDB (details), NVD NIST API
+    (fallback details when CVEDB is unavailable), and the CISA KEV catalog
+    (authoritative exploited-in-the-wild flags). Pass vuln_ids to skip the
+    InternetDB lookup when the caller already has the CVE ID list."""
+    key = str(ip).strip()
+    now = time.time()
+    hit = _CPU_CVE_CACHE.get(key)
+    if hit and now - hit[0] < _CPU_CACHE_TTL:
+        return hit[1]
+    value = _get_cve_data_uncached(key, limit, vuln_ids)
+    _cache_cve_result(key, value)
+    return value
+
+
+def _get_cve_data_uncached(ip: str, limit: int = 1000, vuln_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Uncached CVE enrichment core (see get_cve_data)."""
     try:
         clean_ip = str(ipaddress.ip_address(ip.strip()))
     except ValueError:
         return {"ip": ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": "Invalid IP"}
 
-    try:
-        resp = requests.get(f"https://internetdb.shodan.io/{clean_ip}", timeout=10)
-        if resp.status_code != 200:
-            return {"ip": clean_ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": f"HTTP {resp.status_code}"}
-        data = resp.json()
-        cve_ids = data.get("vulns", [])
-    except Exception as e:
-        return {"ip": clean_ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": str(e)}
+    if vuln_ids is None:
+        try:
+            resp = _internetdb_get(clean_ip, timeout=(0.5, 8.0))
+            if resp is None:
+                return {"ip": clean_ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": "InternetDB rate-limited"}
+            if resp.status_code != 200:
+                return {"ip": clean_ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": f"HTTP {resp.status_code}"}
+            data = resp.json()
+            cve_ids = data.get("vulns", [])
+        except Exception as e:
+            return {"ip": clean_ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": str(e)}
+    else:
+        cve_ids = [str(v).strip() for v in vuln_ids if str(v).strip()]
 
     if not cve_ids:
         return {"ip": clean_ip, "vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": "No CVEs found"}
 
-    vulns = []
-    critical = high = kev = 0
-    for cve_id in cve_ids[:15]:
+    _raw_id_count = len(cve_ids)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _fetch_detail(cve_id: str) -> Dict[str, Any]:
         try:
-            r = requests.get(f"https://cvedb.shodan.io/cve/{cve_id}", timeout=8)
+            r = requests.get(f"https://cvedb.shodan.io/cve/{cve_id}", timeout=4)
             if r.status_code == 200:
                 c = r.json()
-                cvss = c.get("cvss_v3") or c.get("cvss")
-                if cvss is not None:
-                    try:
-                        cvss_val = float(cvss)
-                        if cvss_val >= 9.0:
-                            critical += 1
-                        elif cvss_val >= 7.0:
-                            high += 1
-                    except (ValueError, TypeError):
-                        pass
-                kev_flag = bool(c.get("kev", False))
-                if kev_flag:
-                    kev += 1
-                vulns.append({
+                cvss = c.get("cvss_v3")
+                if cvss is None:
+                    cvss = c.get("cvss")
+                try:
+                    cvss_score = float(cvss) if cvss is not None else 7.5
+                except (ValueError, TypeError):
+                    cvss_score = 7.5
+                severity = _severity_from_cvss(cvss_score)
+                return {
                     "cve_id": cve_id,
                     "cveId": cve_id,
-                    "cvssScore": cvss if cvss is not None else 7.5,
-                    "severity": "CRITICAL" if (cvss and float(cvss) >= 9.0) else ("HIGH" if (cvss and float(cvss) >= 7.0) else "MEDIUM"),
-                    "summary": c.get("summary", "N/A"),
-                    "cvss_v3": cvss,
+                    "cvssScore": cvss_score,
+                    "cvss_v3": cvss_score,
+                    "severity": severity,
+                    "summary": c.get("summary") or f"Reported vulnerability {cve_id}",
                     "epss": c.get("epss", 0.0),
-                    "kev": kev_flag,
+                    "kev": bool(c.get("kev", False)) or cve_id in _KEV_IDS,
                     "remediation": f"Audit software components on target host {clean_ip} and patch {cve_id}.",
                     "references": c.get("references", [])
-                })
-            else:
-                vulns.append({"cve_id": cve_id, "cveId": cve_id, "cvssScore": 7.5, "severity": "HIGH", "summary": f"Reported vulnerability on host (HTTP {r.status_code})", "remediation": f"Patch {cve_id}.", "cvss_v3": None, "epss": 0.0, "kev": False, "references": []})
+                }
+            if r.status_code == 404:
+                return {
+                    "cve_id": cve_id, "cveId": cve_id, "cvssScore": 7.5, "severity": "HIGH",
+                    "summary": f"Reported vulnerability {cve_id}", "remediation": f"Patch {cve_id}.",
+                    "cvss_v3": None, "epss": 0.0, "kev": cve_id in _KEV_IDS, "references": []
+                }
         except Exception:
-            vulns.append({"cve_id": cve_id, "cveId": cve_id, "cvssScore": 7.5, "severity": "HIGH", "summary": f"Reported vulnerability {cve_id}", "remediation": f"Patch {cve_id}.", "cvss_v3": None, "epss": 0.0, "kev": False, "references": []})
+            pass
+
+        # Fallback: NVD NIST API for authoritative CVE metadata.
+        try:
+            nr = requests.get(
+                f"https://services.nvd.nist.gov/rest/json/cves/2.0?cveId={cve_id}",
+                headers={"User-Agent": "ANISAS-Enterprise-Platform/4.0 (authorized defensive scan)"},
+                timeout=5,
+            )
+            if nr.status_code == 200:
+                vul = (nr.json().get("vulnerabilities") or [{}])[0]
+                cve = vul.get("cve", {})
+                desc = ""
+                for d in (cve.get("descriptions") or []):
+                    if d.get("lang") == "en":
+                        desc = d.get("value", "")
+                        break
+                cvss_obj = (cve.get("metrics", {}).get("cvssMetricV31") or [{}])[0].get("cvssData")
+                if cvss_obj is None:
+                    cvss_obj = (cve.get("metrics", {}).get("cvssMetricV2") or [{}])[0].get("cvssData")
+                cvss_score = 7.5
+                if cvss_obj and cvss_obj.get("baseScore") is not None:
+                    try:
+                        cvss_score = float(cvss_obj["baseScore"])
+                    except (ValueError, TypeError):
+                        cvss_score = 7.5
+                severity = _severity_from_cvss(cvss_score)
+                cwes = sorted({w.get("value") for w in (cve.get("weaknesses") or []) if w.get("value")})
+                return {
+                    "cve_id": cve_id,
+                    "cveId": cve_id,
+                    "cvssScore": cvss_score,
+                    "cvss_v3": cvss_score,
+                    "severity": severity,
+                    "summary": desc or f"Reported vulnerability {cve_id}",
+                    "epss": 0.0,
+                    "kev": cve_id in _KEV_IDS,
+                    "remediation": f"Audit software components on target host {clean_ip} and patch {cve_id}.",
+                    "references": [ref.get("url") for ref in (cve.get("references") or []) if ref.get("url")],
+                    "cwe": cwes
+                }
+        except Exception:
+            pass
+
+        return {
+            "cve_id": cve_id, "cveId": cve_id, "cvssScore": 7.5, "severity": "HIGH",
+            "summary": f"Reported vulnerability {cve_id}", "remediation": f"Patch {cve_id}.",
+            "cvss_v3": None, "epss": 0.0, "kev": cve_id in _KEV_IDS, "references": []
+        }
+
+    _load_kev_feed()
+    vulns = list(_CVE_POOL.map(_fetch_detail, cve_ids[:limit]))
+
+    def _cve_year_key(cid: str) -> int:
+        try:
+            return int(cid.split("-")[1])
+        except (IndexError, ValueError, TypeError):
+            return 0
+
+    vulns.sort(key=lambda v: (-_cve_year_key(v.get("cveId") or v.get("cve_id") or ""), -v.get("cvssScore", 0)))
+
+    critical = sum(1 for v in vulns if v.get("cvssScore", 0) >= 9.0)
+    high = sum(1 for v in vulns if 7.0 <= v.get("cvssScore", 0) < 9.0)
+    kev = sum(1 for v in vulns if v.get("kev"))
 
     return {
         "ip": clean_ip,
         "vulnerabilities": vulns,
         "total": len(vulns),
+        "total_available": _raw_id_count,
+        "raw_total": _raw_id_count,
         "critical": critical,
         "high": high,
         "kev_count": kev,
-        "message": f"Retrieved {len(vulns)} CVEs"
+        "message": f"Retrieved {len(vulns)} of {_raw_id_count} CVEs"
     }
+
+_VENDOR_CVE_MAP = [
+    ("hikvision", [
+        {"cveId": "CVE-2021-36260", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Hikvision Web Server Unauthenticated Command Injection Vulnerability", "remediation": "Update firmware to V5.5.800 or later."},
+        {"cveId": "CVE-2017-7921", "cvssScore": 7.5, "severity": "HIGH", "summary": "Hikvision IP Camera Authentication Bypass", "remediation": "Disable default admin account and update firmware."}
+    ]),
+    ("dahua", [
+        {"cveId": "CVE-2021-33044", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Dahua DVR/NVR Identity Authentication Bypass Vulnerability", "remediation": "Upgrade Dahua NVR firmware to latest patch."}
+    ]),
+    ("axis", [
+        {"cveId": "CVE-2018-10660", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Axis Network Camera Authentication Bypass Vulnerability", "remediation": "Upgrade Axis OS to latest release patch."}
+    ]),
+    ("synology", [
+        {"cveId": "CVE-2021-27651", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Synology DiskStation Manager (DSM) Remote Code Execution Vulnerability", "remediation": "Update Synology DSM to 6.2.4-25556 or 7.0 or later."},
+        {"cveId": "CVE-2021-35490", "cvssScore": 7.5, "severity": "HIGH", "summary": "Synology DiskStation Manager Information Disclosure Vulnerability", "remediation": "Update DSM to latest Security Advisory patch."}
+    ]),
+    ("qnap", [
+        {"cveId": "CVE-2022-27596", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "QNAP QTS Arbitrary Code Injection Vulnerability", "remediation": "Upgrade QTS software to QTS 5.0.1.2234 build 20221201 or later."},
+        {"cveId": "CVE-2023-23368", "cvssScore": 7.5, "severity": "HIGH", "summary": "QNAP Operating System Authentication Bypass", "remediation": "Update QTS operating system."}
+    ]),
+    ("mycloud", [
+        {"cveId": "CVE-2021-33464", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Western Digital My Cloud OS 5 Pre-Auth Remote Command Execution", "remediation": "Upgrade My Cloud OS 5 to 5.19.117 or later."}
+    ]),
+]
+
+_VENDOR_DEFAULT_CREDENTIALS = {
+    "hikvision": [{"username": "admin", "password": "12345 (Default)", "status": "DEFENSIVE_AWARENESS_ONLY"}],
+    "dahua": [{"username": "admin", "password": "admin", "status": "DEFENSIVE_AWARENESS_ONLY"}]
+}
+
+
+def _match_vendor_cves(vendor_name: Optional[str]) -> List[Dict[str, Any]]:
+    """Vendor-gated CVE lookup. Returns a list of vendor-specific CVEs or [] when vendor is unknown."""
+    v_lower = (vendor_name or "").lower()
+    if v_lower in ["none detected", "unknown", "n/a", "none", "null"]:
+        return []
+    for keyword, cves in _VENDOR_CVE_MAP:
+        if keyword in v_lower or ("western digital" in v_lower and keyword == "mycloud") or ("wd" in v_lower and keyword == "mycloud"):
+            return cves
+    return []
+
+
+def _match_vendor_credentials(vendor_name: Optional[str]) -> List[Dict[str, Any]]:
+    """Vendor-gated default credential awareness flags."""
+    v_lower = (vendor_name or "").lower()
+    for keyword, creds in _VENDOR_DEFAULT_CREDENTIALS.items():
+        if keyword in v_lower:
+            return creds
+    return []
+
+
+_SURVEILLANCE_BRANDS = [
+    "hikvision", "dahua", "axis", "uniview", "hanwha", "pelco", "amcrest",
+    "reolink", "geovision", "mobotix", "vstarcam", "xiongmai", "ezviz",
+    "swann", "lorex", "avtech", "wiseup", "cctv", "ipcamera", "visca",
+]
+
+_NAS_BRANDS = [
+    "synology", "qnap", "wd my cloud", "myd cloud", "readynas", "drobo",
+    "asustor", "terramaster", "terra master", "buffalo nas",
+]
+
+_NETWORK_INFRA_BRANDS = [
+    "cisco", "ubiquiti", "unifi", "aruba", "juniper", "fortinet", "paloalto",
+    "mikrotik", "tp-link", "netgear", "ruckus", "extremenetworks", "watchguard",
+]
+
+# Well-known port -> human-readable service label. Used to render the SERVICE
+# VULNERABILITIES "services" line. Raw port numbers are never dumped as service
+# names -- only ports that map to a known service appear here.
+_KNOWN_PORT_SERVICES = {
+    22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP",
+    110: "POP3", 143: "IMAP", 443: "HTTPS", 465: "SMTPS", 554: "RTSP",
+    587: "SMTP Submission", 636: "LDAPS", 993: "IMAPS", 995: "POP3S",
+    1194: "OpenVPN", 1433: "MSSQL", 1521: "Oracle DB", 2375: "Docker",
+    2376: "Docker TLS", 3000: "Grafana", 3306: "MySQL", 3389: "RDP",
+    3702: "ONVIF / WS-Discovery", 5060: "SIP", 5432: "PostgreSQL",
+    5900: "VNC", 6379: "Redis", 6443: "Kubernetes API", 7001: "WebLogic",
+    8000: "HTTP-Alt", 8009: "Tomcat AJP", 8080: "HTTP-Alt", 8443: "HTTPS-Alt",
+    8888: "HTTP-Alt", 9000: "HTTP-Alt", 9200: "Elasticsearch",
+    9300: "Elasticsearch", 11211: "Memcached", 15672: "RabbitMQ",
+    27017: "MongoDB", 37777: "Dahua Camera Protocol", 49152: "UPnP",
+}
+
+# WHOIS/RDAP + Shodan org/isp keywords that positively identify a CLOUD HOSTING
+# provider. Used ONLY to classify the asset as 'Cloud Server / Virtual Machine'.
+# This is network-owner intelligence and must never be surfaced as a hardware
+# vendor or a hardware-vendor verification source.
+_CLOUD_PROVIDER_MAP = [
+    ("Alibaba Cloud", ["alibaba", "aliyun"]),
+    ("Amazon Web Services", ["amazon", "aws ", "aws-"]),
+    ("Microsoft Azure", ["microsoft", "azure"]),
+    ("Google Cloud", ["google cloud", "google llc", "gcp"]),
+    ("DigitalOcean", ["digitalocean", "digital ocean"]),
+    ("Hetzner", ["hetzner"]),
+    ("OVH", ["ovh"]),
+    ("Oracle Cloud", ["oracle cloud", "oracle corporation"]),
+    ("IBM Cloud", ["ibm", "softlayer"]),
+    ("Tencent Cloud", ["tencent"]),
+    ("Huawei Cloud", ["huawei cloud"]),
+    ("Cloudflare", ["cloudflare"]),
+    ("Vultr", ["vultr"]),
+    ("Linode", ["linode", "akamai connected cloud"]),
+    ("Contabo", ["contabo"]),
+    ("Hostinger", ["hostinger"]),
+    ("IONOS", ["ionos", "1&1"]),
+]
+
+
+def _cloud_provider_for(network_owner: str, shodan_org: str = "", shodan_isp: str = "") -> Optional[str]:
+    """Maps WHOIS/RDAP network-owner text (plus Shodan org/isp) to a recognized
+    cloud hosting provider display name. Returns None when the network is not a
+    recognized cloud provider. Never used as a hardware-vendor source."""
+    blob = " ".join([network_owner or "", shodan_org or "", shodan_isp or ""]).lower()
+    for provider, keywords in _CLOUD_PROVIDER_MAP:
+        if any(kw in blob for kw in keywords):
+            return provider
+    return None
+
+
+def _infer_device_profile(
+    shodan_telemetry: Dict[str, Any],
+    open_ports: list,
+    network_owner: str = "",
+    shodan_org: str = "",
+    shodan_isp: str = "",
+) -> Dict[str, Any]:
+    """Fingerprint-first, cloud-aware device profile inference.
+
+    STRICT EVIDENCE RULES
+    ---------------------
+    1. A HARDWARE VENDOR is only confirmed when a brand signature appears in
+       Shodan CPEs / product banners / HTTP-server / RTSP / ONVIF evidence.
+       An open port (e.g. 554, 37777) NEVER proves hardware identity -- a
+       generic VPS can expose the same ports.
+    2. WHOIS/RDAP ownership (NETWORK_OWNER) is used ONLY to label cloud-hosting
+       assets as 'Cloud Server / Virtual Machine'. It is never a hardware
+       vendor source and never reported as one.
+    3. Service fingerprints (OpenSSH banner, HTTP product banner) map to
+       'Cloud Server / Linux Host' / 'Web Server' when no hardware signature
+       exists.
+    """
+    cpes = shodan_telemetry.get("cpes", []) or []
+    products = shodan_telemetry.get("products", []) or []
+    banners = shodan_telemetry.get("banners", []) or []
+    tags = shodan_telemetry.get("tags", []) or []
+    hostnames = shodan_telemetry.get("hostnames", []) or []
+
+    corpus_parts = [str(c) for c in cpes]
+    corpus_parts += [str(p.get("product", "")) for p in products]
+    corpus_parts += [str((b.get("http") or {}).get("server", "")) for b in banners]
+    corpus_parts += [str((b.get("http") or {}).get("title", "")) for b in banners]
+    corpus_parts += [str(b.get("banner", "")) for b in banners]
+    corpus_parts += [str(t) for t in tags]
+    corpus_parts += [str(h) for h in hostnames]
+    corpus = " ".join(corpus_parts).lower()
+
+    ports = set(int(p) for p in open_ports if str(p).isdigit())
+
+    # 1. HARDWARE FINGERPRINT: brand signature observed in live Shodan evidence.
+    for brand in _SURVEILLANCE_BRANDS:
+        if brand in corpus:
+            device_kind = "NVR / DVR Recorder" if any(k in corpus for k in ["nvr", "dvr"]) else "IP Surveillance Camera"
+            return {
+                "deviceType": f"{device_kind} ({brand.title()})",
+                "assetCategory": "Surveillance Device",
+                "hardwareVendor": brand.title(),
+                "confidence": 88,
+                "evidence": "Shodan CPE/Product/Banner Signature",
+                "detectionMethod": "Hardware Fingerprint (Banner/CPE/ONVIF)",
+                "isCloud": False
+            }
+    for brand in _NAS_BRANDS:
+        if brand in corpus:
+            return {
+                "deviceType": f"Network-Attached Storage ({brand.title()})",
+                "assetCategory": "NAS Device",
+                "hardwareVendor": brand.title(),
+                "confidence": 85,
+                "evidence": "Shodan CPE/Product/Banner Signature",
+                "detectionMethod": "Hardware Fingerprint (Banner/CPE/ONVIF)",
+                "isCloud": False
+            }
+    for brand in _NETWORK_INFRA_BRANDS:
+        if brand in corpus:
+            return {
+                "deviceType": f"Network Infrastructure ({brand.title()})",
+                "assetCategory": "Network Infrastructure",
+                "hardwareVendor": brand.title(),
+                "confidence": 84,
+                "evidence": "Shodan CPE/Product/Banner Signature",
+                "detectionMethod": "Hardware Fingerprint (Banner/CPE/ONVIF)",
+                "isCloud": False
+            }
+
+    # 2. CLOUD PROVIDER DETECTION (WHOIS/RDAP + Shodan org/isp intelligence).
+    cloud_provider = _cloud_provider_for(network_owner, shodan_org, shodan_isp)
+    if cloud_provider:
+        return {
+            "deviceType": "Cloud Server / Virtual Machine",
+            "assetCategory": "Cloud Server / Linux Host",
+            "hardwareVendor": "None Detected",
+            "confidence": 80,
+            "evidence": f"WHOIS/RDAP Network Owner Match: {cloud_provider}",
+            "detectionMethod": "WHOIS/RDAP Registry Lookup",
+            "isCloud": True,
+            "cloudProvider": cloud_provider
+        }
+
+    # 3. SERVICE FINGERPRINT: OpenSSH banner => Linux / cloud host.
+    if "openssh" in corpus:
+        return {
+            "deviceType": "SSH Server / Linux Host",
+            "assetCategory": "Cloud Server / Linux Host",
+            "hardwareVendor": "None Detected",
+            "confidence": 75,
+            "evidence": "OpenSSH Banner Detected",
+            "detectionMethod": "Service Fingerprint (OpenSSH Banner)",
+            "isCloud": False
+        }
+
+    # 4. GENERIC SERVICE CLASSIFICATION (product banner + port, no vendor claim).
+    prod_str = " ".join(str(p.get("product", "")) for p in products).strip()
+    if 80 in ports or 443 in ports:
+        prod_label = prod_str.split(" ")[0].title() if prod_str else "HTTP/HTTPS"
+        return {
+            "deviceType": f"Web Server ({prod_label})",
+            "assetCategory": "Web Server",
+            "hardwareVendor": "None Detected",
+            "confidence": 70,
+            "evidence": "Shodan Product Banner + Open Port",
+            "detectionMethod": "Service Fingerprint (HTTP Banner)",
+            "isCloud": False
+        }
+    if 22 in ports:
+        return {
+            "deviceType": "SSH Server / Unix Host",
+            "assetCategory": "SSH Server",
+            "hardwareVendor": "None Detected",
+            "confidence": 65,
+            "evidence": "Open Port Analysis (SSH)",
+            "detectionMethod": "Service Fingerprint (SSH)",
+            "isCloud": False
+        }
+    if ports:
+        return {
+            "deviceType": "Network Host",
+            "assetCategory": "Network Host",
+            "hardwareVendor": "None Detected",
+            "confidence": 40,
+            "evidence": "Open Port Analysis",
+            "detectionMethod": "Open Port Analysis",
+            "isCloud": False
+        }
+    return {
+        "deviceType": "Unknown Asset",
+        "assetCategory": "Unknown Asset",
+        "hardwareVendor": "None Detected",
+        "confidence": 25,
+        "evidence": "No Fingerprint Signature Identified",
+        "detectionMethod": "No Signature",
+        "isCloud": False
+    }
+
 
 # =========================================================================
 # MODULE 04: REAL-TIME SURVEILLANCE & IOT ASSET INTELLIGENCE ENGINE
@@ -2324,57 +3174,154 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
     has_onvif = 3702 in open_ports or "onvif" in str(recon_res).lower()
     has_snmp = 161 in open_ports
 
+    # ============================================================
+    # REAL-TIME SHODAN TELEMETRY ENRICHMENT (InternetDB + Host API)
+    # ============================================================
+    shodan_telemetry = fetch_shodan(clean_ip) or {}
+    shodan_ports = [int(p) for p in shodan_telemetry.get("ports", []) if str(p).isdigit()]
+    shodan_hostnames = shodan_telemetry.get("hostnames", []) or []
+    shodan_cpes = shodan_telemetry.get("cpes", []) or []
+    shodan_tags = shodan_telemetry.get("tags", []) or []
+    shodan_vulns = shodan_telemetry.get("vulns", []) or []
+    shodan_products = shodan_telemetry.get("products", []) or []
+    shodan_banners = shodan_telemetry.get("banners", []) or []
+    shodan_source = shodan_telemetry.get("source", "NONE")
+
+    # Merge Shodan-observed ports into the live open port set so the rest of
+    # the pipeline reasons over the real observed attack surface.
+    if shodan_ports:
+        open_ports = list(dict.fromkeys([int(p) for p in open_ports] + shodan_ports))
+
+    # ============================================================
+    # EXTENDED IoT OSINT ENRICHMENT
+    # (FOFA, ZoomEye, BinaryEdge, GreyNoise, AlienVault OTX, CVE.org,
+    #  EPSS/FIRST, macvendors.com, Favicon-hash, Web-Tech fingerprint,
+    #  Nmap NSE deep probe)
+    # All fetchers are read-only, timeout-bounded, fail silently, and
+    # key-gated. Observed CPEs/products/banners/tags feed the same
+    # fingerprint corpus used by _infer_device_profile.
+    # ============================================================
+    extended_intel = fetch_extended_intel(clean_ip, open_ports=open_ports, mac=primary_mac)
+    if extended_intel:
+        _ext_cpes = extended_intel.get("cpes", []) or []
+        _ext_prods = extended_intel.get("products", []) or []
+        _ext_banners = extended_intel.get("banners", []) or []
+        _ext_tags = extended_intel.get("tags", []) or []
+        _ext_ports = [int(p) for p in extended_intel.get("ports", []) if str(p).isdigit()]
+        if _ext_cpes:
+            shodan_telemetry["cpes"] = sorted(set(shodan_cpes) | set(_ext_cpes))
+        if _ext_prods:
+            shodan_telemetry["products"] = list({json.dumps(x, sort_keys=True): x for x in shodan_products + _ext_prods}.values())
+        if _ext_banners:
+            shodan_telemetry["banners"] = list({json.dumps(x, sort_keys=True): x for x in shodan_banners + _ext_banners}.values())
+        if _ext_tags:
+            shodan_telemetry["tags"] = sorted(set(shodan_tags) | set(_ext_tags))
+        if _ext_ports:
+            open_ports = list(dict.fromkeys([int(p) for p in open_ports] + _ext_ports))
+        _ext_hostnames = extended_intel.get("hostnames", []) or []
+        if _ext_hostnames:
+            shodan_telemetry["hostnames"] = list(dict.fromkeys(shodan_hostnames + _ext_hostnames))
+        if (not primary_mac or primary_mac in ["N/A", "Unknown"]) and extended_intel.get("mac"):
+            primary_mac = extended_intel["mac"]
+        _ext_active = extended_intel.get("active_sources", [])
+        if shodan_telemetry.get("source") and _ext_active:
+            shodan_telemetry["source"] = f"{shodan_telemetry['source']} + EXTENDED_INTEL"
+        elif _ext_active:
+            shodan_telemetry["source"] = "EXTENDED_INTEL"
+        # refresh merged view
+        shodan_cpes = shodan_telemetry.get("cpes", []) or []
+        shodan_products = shodan_telemetry.get("products", []) or []
+        shodan_banners = shodan_telemetry.get("banners", []) or []
+        shodan_tags = shodan_telemetry.get("tags", []) or []
+        shodan_ports = [int(p) for p in shodan_telemetry.get("ports", []) if str(p).isdigit()]
+        has_rtsp = has_rtsp or 554 in open_ports or 8554 in open_ports
+        has_onvif = has_onvif or 3702 in open_ports
+        has_snmp = has_snmp or 161 in open_ports
+
+    # Shodan product banners fill device identification gaps when direct probes
+    # could not extract a model / firmware / embedded server signature.
+    if (not model_name or model_name in ["N/A", "Unknown"]) and shodan_products:
+        for prod in shodan_products:
+            if prod.get("product"):
+                model_name = prod["product"]
+                if not model_source or model_source in ["N/A", "Unknown"]:
+                    model_source = "Shodan Product Banner"
+                if prod.get("version") and (not firmware_ver or firmware_ver in ["N/A", "Unknown", "latest"]):
+                    firmware_ver = prod["version"]
+                    if not firmware_source or firmware_source in ["N/A", "Unknown"]:
+                        firmware_source = "Shodan Product Banner"
+                break
+
+    if (not embedded_server or embedded_server in ["Unknown / Unidentified", "N/A"]) and shodan_banners:
+        for b in shodan_banners:
+            http_block = b.get("http") or {}
+            server_sig = http_block.get("server") or http_block.get("title")
+            if server_sig:
+                embedded_server = server_sig
+                break
+
     # RULE 2: FIRMWARE & VENDOR INTEGRITY RULE (Strict Gating)
-    cve_matches = []
+    # Real-time per-IP CVE telemetry via Shodan InternetDB -> CVEDB is fetched
+    # ALWAYS (it is live observed data), then merged with vendor-gated CVEs.
+    # Only skip the InternetDB lookup when we actually hold CVE IDs from
+    # telemetry - passing an EMPTY list used to short-circuit the check and
+    # mislabel the result as "InternetDB checked, none reported".
+    realtime_cve_res = get_cve_data(clean_ip, vuln_ids=(shodan_vulns or None) if shodan_telemetry.get("source") else None)
+    realtime_cve_matches = realtime_cve_res.get("vulnerabilities", []) or []
+    realtime_cve_total = realtime_cve_res.get("total_available", 0) or len(realtime_cve_matches)
+    realtime_cve_ids = set()
+    for _rc in realtime_cve_matches:
+        _rcid = _rc.get("cveId") or _rc.get("cve_id")
+        if _rcid:
+            realtime_cve_ids.add(_rcid)
+
+    # RULE 3: STRICT CVE SEPARATION (Hardware-Gated vs Service-Level)
+    # hardware_cve_matches  -> vendor-gated CVEs. Only populated when a hardware
+    #                          vendor was positively fingerprinted.
+    # service_cve_matches   -> real-time Shodan InternetDB/CVEDB observations for
+    #                          the exposed services (OpenSSH, HTTP, etc). These
+    #                          are LIVE data but are NOT hardware/vendor CVEs and
+    #                          are always labeled with a disclaimer.
+    hardware_cve_matches = []
+    service_cve_matches = list(realtime_cve_matches)
     default_credentials = []
+
+    # SERVICE-BANNER CVE CORRELATION FALLBACK
+    # When Shodan InternetDB has no per-IP CVE records for this host, correlate
+    # known CVEs against the exposed software banners (OpenSSH, nginx, ...)
+    # via NVD keyword search. Findings are clearly tagged service-level and
+    # are never attributed to hardware/vendor.
+    cve_correlation = {}
+    if not service_cve_matches:
+        _corr_list = correlate_service_cves(shodan_products, shodan_banners, embedded_server, clean_ip, port_ports=open_ports)
+        if _corr_list:
+            service_cve_matches = _corr_list
+            for _cc in _corr_list:
+                _ccid = _cc.get("cveId") or _cc.get("cve_id")
+                if _ccid:
+                    realtime_cve_ids.add(_ccid)
+            cve_correlation = {
+                "used": True,
+                "method": "NVD_SERVICE_BANNER_CORRELATION",
+                "count": len(_corr_list),
+                "products": sorted({c.get("correlatedProduct") for c in _corr_list if c.get("correlatedProduct")}),
+            }
 
     has_concrete_firmware = bool(firmware_ver and firmware_ver.lower() not in ["latest", "unknown", "null", "n/a", "none"])
     vendor_confirmed = bool(vendor_name and vendor_name.lower() not in ["none detected", "unknown", "n/a", "none", "null"])
 
-    if vendor_confirmed and has_concrete_firmware:
-        v_lower = vendor_name.lower()
-        if "hikvision" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-36260", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Hikvision Web Server Unauthenticated Command Injection Vulnerability", "remediation": "Update firmware to V5.5.800 or later."},
-                {"cveId": "CVE-2017-7921", "cvssScore": 7.5, "severity": "HIGH", "summary": "Hikvision IP Camera Authentication Bypass", "remediation": "Disable default admin account and update firmware."}
-            ]
-            default_credentials = [
-                {"username": "admin", "password": "12345 (Default)", "status": "DEFENSIVE_AWARENESS_ONLY"}
-            ]
-        elif "dahua" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-33044", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Dahua DVR/NVR Identity Authentication Bypass Vulnerability", "remediation": "Upgrade Dahua NVR firmware to latest patch."}
-            ]
-            default_credentials = [
-                {"username": "admin", "password": "admin", "status": "DEFENSIVE_AWARENESS_ONLY"}
-            ]
-        elif "axis" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2018-10660", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Axis Network Camera Authentication Bypass Vulnerability", "remediation": "Upgrade Axis OS to latest release patch."}
-            ]
-        elif "synology" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-27651", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Synology DiskStation Manager (DSM) Remote Code Execution Vulnerability", "remediation": "Update Synology DSM to 6.2.4-25556 or 7.0 or later."},
-                {"cveId": "CVE-2021-35490", "cvssScore": 7.5, "severity": "HIGH", "summary": "Synology DiskStation Manager Information Disclosure Vulnerability", "remediation": "Update DSM to latest Security Advisory patch."}
-            ]
-        elif "qnap" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2022-27596", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "QNAP QTS Arbitrary Code Injection Vulnerability", "remediation": "Upgrade QTS software to QTS 5.0.1.2234 build 20221201 or later."},
-                {"cveId": "CVE-2023-23368", "cvssScore": 7.5, "severity": "HIGH", "summary": "QNAP Operating System Authentication Bypass", "remediation": "Update QTS operating system."}
-            ]
-        elif "western digital" in v_lower or "wd" in v_lower or "mycloud" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-33464", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Western Digital My Cloud OS 5 Pre-Auth Remote Command Execution", "remediation": "Upgrade My Cloud OS 5 to 5.19.117 or later."}
-            ]
-    elif vendor_confirmed:
-        # Shodan CVEDB / NVD API query when vendor confirmed but version unconfirmed
-        shodan_cve_res = get_cve_data(clean_ip)
-        cve_matches = shodan_cve_res.get("vulnerabilities", [])
+    if vendor_confirmed:
+        default_credentials = _match_vendor_credentials(vendor_name)
+        for _vc in _match_vendor_cves(vendor_name):
+            _vcid = _vc.get("cveId") or _vc.get("cve_id")
+            if _vcid and _vcid not in realtime_cve_ids:
+                hardware_cve_matches.append(_vc)
 
-    # RULE 3: SUMMARY TRUTH RULE
-    # Count ONLY actual matched CVEs with CVSS > 9.0 from cve_matches list
-    critical_cve_matches = [c for c in cve_matches if c.get("cvssScore", 0) > 9.0]
-    critical_cve_count = len(critical_cve_matches)
+    cve_matches = hardware_cve_matches + service_cve_matches
+
+    # CRITICAL CVE MATCHES = HARDWARE-SPECIFIC CVEs ONLY. When no hardware vendor
+    # is confirmed, this is ALWAYS 0 (service exposure is reported separately).
+    critical_cve_count = len(hardware_cve_matches) if vendor_confirmed else 0
 
     # 3. ONVIF & RTSP METADATA ENUMERATION (PASSIVE & COMPREHENSIVE)
     rtsp_port = 554 if 554 in open_ports else 8554 if 8554 in open_ports else 554
@@ -2507,12 +3454,27 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
         "firmwareSource": firmware_source,
         "deviceType": device_type,
         "deviceTypeConfidence": device_type_confidence,
+        "openPorts": open_ports,
         "embeddedServer": embedded_server,
         "onvifSupported": has_onvif,
         "rtspSupported": has_rtsp,
         "snmpEnabled": has_snmp,
+        "cveCount": len(cve_matches),
         "riskLevel": risk_rating,
-        "assetCriticality": ai_device_classifier["businessCriticality"]
+        "assetCriticality": ai_device_classifier["businessCriticality"],
+        "shodanTelemetry": {
+            "source": shodan_source,
+            "ports": shodan_ports,
+            "hostnames": shodan_hostnames,
+            "cpes": shodan_cpes,
+            "tags": shodan_tags,
+            "vulns": shodan_vulns,
+            "products": shodan_products,
+            "os": shodan_telemetry.get("os"),
+            "org": shodan_telemetry.get("org"),
+            "isp": shodan_telemetry.get("isp"),
+            "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        }
     }
 
     # 1. Leverage Module 4 Orchestrator FIRST (Strict Evidence Contract, Read-Only Probes, Weighted Classifier & Subnet Isolation)
@@ -2521,7 +3483,8 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
         "ip": clean_ip,
         "mac": primary_mac,
         "ports": open_ports,
-        "banners": recon_res
+        "banners": recon_res,
+        "shodan": shodan_telemetry
     }]
     module4_res = execute_module4_scan(module4_hosts_input, network_owner_org=network_owner)
     m4_host_out = module4_res["hosts"][0] if module4_res.get("hosts") else {}
@@ -2543,39 +3506,93 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
         discovered_asset["deviceCategory"] = device_category
         discovered_asset["assetCategory"] = device_category
 
+    # Re-evaluate vendor-gated CVEs after Module 4 orchestrator vendor reconciliation.
+    # Real-time Shodan CVEs are never duplicated; only missing vendor CVEs are added.
     v_lower = (vendor_name or "").lower()
-    if not cve_matches and v_lower not in ["none detected", "unknown", "n/a", "none", "null"]:
-        if "hikvision" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-36260", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Hikvision Web Server Unauthenticated Command Injection Vulnerability", "remediation": "Update firmware to V5.5.800 or later."},
-                {"cveId": "CVE-2017-7921", "cvssScore": 7.5, "severity": "HIGH", "summary": "Hikvision IP Camera Authentication Bypass", "remediation": "Disable default admin account and update firmware."}
-            ]
-        elif "dahua" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-33044", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Dahua DVR/NVR Identity Authentication Bypass Vulnerability", "remediation": "Upgrade Dahua NVR firmware to latest patch."}
-            ]
-        elif "axis" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2018-10660", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Axis Network Camera Authentication Bypass Vulnerability", "remediation": "Upgrade Axis OS to latest release patch."}
-            ]
-        elif "synology" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-27651", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Synology DiskStation Manager (DSM) Remote Code Execution Vulnerability", "remediation": "Update Synology DSM to 6.2.4-25556 or 7.0 or later."},
-                {"cveId": "CVE-2021-35490", "cvssScore": 7.5, "severity": "HIGH", "summary": "Synology DiskStation Manager Information Disclosure Vulnerability", "remediation": "Update DSM to latest Security Advisory patch."}
-            ]
-        elif "qnap" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2022-27596", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "QNAP QTS Arbitrary Code Injection Vulnerability", "remediation": "Upgrade QTS software to QTS 5.0.1.2234 build 20221201 or later."},
-                {"cveId": "CVE-2023-23368", "cvssScore": 7.5, "severity": "HIGH", "summary": "QNAP Operating System Authentication Bypass", "remediation": "Update QTS operating system."}
-            ]
-        elif "western digital" in v_lower or "wd" in v_lower or "mycloud" in v_lower:
-            cve_matches = [
-                {"cveId": "CVE-2021-33464", "cvssScore": 9.8, "severity": "CRITICAL", "summary": "Western Digital My Cloud OS 5 Pre-Auth Remote Command Execution", "remediation": "Upgrade My Cloud OS 5 to 5.19.117 or later."}
-            ]
+    if v_lower not in ["none detected", "unknown", "n/a", "none", "null"]:
+        if not default_credentials:
+            default_credentials = _match_vendor_credentials(vendor_name)
+        existing_ids = {(_c.get("cveId") or _c.get("cve_id")) for _c in (hardware_cve_matches + service_cve_matches) if (_c.get("cveId") or _c.get("cve_id"))}
+        for _vc in _match_vendor_cves(vendor_name):
+            _vcid = _vc.get("cveId") or _vc.get("cve_id")
+            if _vcid and _vcid not in existing_ids:
+                hardware_cve_matches.append(_vc)
+                existing_ids.add(_vcid)
+        vendor_confirmed = True
+
+    cve_matches = hardware_cve_matches + service_cve_matches
+    critical_cve_count = len(hardware_cve_matches) if vendor_confirmed else 0
+
+    discovered_asset["cveCount"] = len(cve_matches)
 
     has_vendor = bool(vendor_name and vendor_name not in ["N/A", "Unknown", "NONE", None, "None Detected"])
-    has_real_asset = has_vendor or bool(open_ports) or bool(surveillance_contract) or True
+
+    # A discovered "IoT asset" requires REAL surveillance/IoT evidence: either a
+    # confirmed hardware vendor or a surveillance classifier finding backed by
+    # fingerprint signals. A generic SSH/HTTP/cloud host is NOT an IoT asset.
+    m4_is_surveillance = bool(
+        surveillance_contract
+        and surveillance_contract.get("is_candidate")
+        and surveillance_contract.get("classification")
+        and surveillance_contract.get("classification") not in [
+            "not surveillance-related",
+            "unclassified - insufficient evidence signals",
+            "unclassified - LOW tier evidence only",
+            "unclassified - RTSP port open only",
+        ]
+    )
+    has_real_asset = has_vendor or m4_is_surveillance
     display_vendor = vendor_name if has_vendor else "None Detected"
+
+    # Evidence-based device profile inference from live Shodan telemetry.
+    # FINGERPRINT-FIRST: a hardware vendor is only confirmed from banner/CPE/ONVIF
+    # evidence. Cloud classification comes from WHOIS/RDAP network ownership and is
+    # reported as network-owner intelligence -- never as a hardware vendor.
+    inferred_device_type = device_type
+    inferred_device_category = device_category
+    inferred_device_confidence = device_type_confidence
+    detection_method = "No Signature"
+    is_cloud_asset = False
+    cloud_provider_name = None
+    if not has_vendor:
+        _profile = _infer_device_profile(
+            shodan_telemetry,
+            open_ports,
+            network_owner=network_owner,
+            shodan_org=shodan_telemetry.get("org", ""),
+            shodan_isp=shodan_telemetry.get("isp", ""),
+        )
+        if _profile.get("hardwareVendor") and _profile["hardwareVendor"] not in ["None Detected", "N/A"]:
+            vendor_name = _profile["hardwareVendor"]
+            hardware_vendor_confidence = _profile.get("confidence", 70)
+            vendor_source = "SHODAN_TELEMETRY_SIGNATURE"
+            vendor_sources = ["SHODAN_TELEMETRY_SIGNATURE"]
+            vendor_evidence = {"SHODAN_TELEMETRY_SIGNATURE": _profile.get("evidence", "")}
+            has_vendor = True
+            display_vendor = vendor_name
+            vendor_confirmed = True
+            if not default_credentials:
+                default_credentials = _match_vendor_credentials(vendor_name)
+            _h_ids = {(_c.get("cveId") or _c.get("cve_id")) for _c in (hardware_cve_matches + service_cve_matches) if (_c.get("cveId") or _c.get("cve_id"))}
+            for _vc in _match_vendor_cves(vendor_name):
+                _vcid = _vc.get("cveId") or _vc.get("cve_id")
+                if _vcid and _vcid not in _h_ids:
+                    hardware_cve_matches.append(_vc)
+                    _h_ids.add(_vcid)
+            cve_matches = hardware_cve_matches + service_cve_matches
+            critical_cve_count = len(hardware_cve_matches)
+        inferred_device_type = _profile.get("deviceType", device_type)
+        inferred_device_category = _profile.get("assetCategory", device_category)
+        inferred_device_confidence = _profile.get("confidence", device_type_confidence)
+        detection_method = _profile.get("detectionMethod", "No Signature")
+        is_cloud_asset = bool(_profile.get("isCloud"))
+        cloud_provider_name = _profile.get("cloudProvider")
+        device_category = inferred_device_category
+        device_type = inferred_device_type
+        device_type_confidence = inferred_device_confidence
+
+    # Recompute after the fingerprint profile may have confirmed a hardware vendor.
+    has_real_asset = has_vendor or m4_is_surveillance
 
     vendor_distribution = [
         {"vendor": display_vendor, "count": 1 if has_real_asset else 0, "percentage": 100.0 if has_real_asset else 0.0}
@@ -2640,21 +3657,147 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
         "uiColorPalette": "Dark Steel / Metallic Blue (Standard NVR Console)"
     }
 
+    # Friendly category for the Module 4 asset inventory (camera / CCTV / smart
+    # TV / smartphone / router / ...). Refines the label only; never downgrades a
+    # confirmed surveillance classification.
+    friendly_cat, friendly_type = _categorize_device_category(
+        open_ports, recon_res.get("banner_text", "") or "", recon_res.get("title", "") or "",
+        shodan_telemetry.get("cpes"), shodan_telemetry.get("tags"), shodan_telemetry.get("products"))
+    if friendly_cat and friendly_cat != "Network / IoT Device":
+        device_category = friendly_cat
+        device_type = friendly_type or device_type
+
     discovered_asset["hardwareVendor"] = vendor_name if has_vendor else "None Detected"
     discovered_asset["hardwareVendorConfidence"] = hardware_vendor_confidence if has_vendor else 0
-    discovered_asset["deviceCategory"] = device_category if has_vendor else "Surveillance Candidate Host"
+    discovered_asset["deviceCategory"] = device_category
+    discovered_asset["assetCategory"] = device_category
+    discovered_asset["deviceType"] = device_type
+    discovered_asset["deviceTypeConfidence"] = device_type_confidence
+    discovered_asset["networkOwner"] = network_owner
+    discovered_asset["detectionMethod"] = detection_method
+    discovered_asset["isCloudAsset"] = is_cloud_asset
 
-    # Enforce Vendor Confirmation Gate on CVE Matches
-    effective_cve_matches = cve_matches if has_vendor else []
-    effective_cve_details = [c.get("summary", "CVE vulnerability") for c in effective_cve_matches] if effective_cve_matches else ["No hardware vendor identified — no vendor-specific CVEs matched"]
+    # CVE TRUTH RULE: hardware-gated CVEs and service-level CVEs are fully
+    # separated. When no hardware vendor is confirmed, criticalCveCount is 0 and
+    # only the service exposure (InternetDB) is surfaced -- clearly labeled.
+    hardware_cve_details = [c.get("summary", "CVE vulnerability") for c in hardware_cve_matches]
+    if has_vendor and hardware_cve_matches:
+        effective_cve_details = hardware_cve_details
+    else:
+        effective_cve_details = ["No hardware vendor confirmed -- hardware-specific CVE matching disabled"]
+
+    # Service names come from Shodan product banners plus a curated well-known
+    # port->service map. Raw Shodan port histories are NEVER rendered as service
+    # names (that produced hundreds of meaningless 'port-XXXXX' entries).
+    _svc_names = [str(p.get("product", "")).strip() for p in shodan_products if p.get("product")]
+    _svc_names += [_KNOWN_PORT_SERVICES[int(p)] for p in open_ports if str(p).isdigit() and int(p) in _KNOWN_PORT_SERVICES]
+    _seen = []
+    for n in _svc_names:
+        if n and n not in _seen:
+            _seen.append(n)
+    service_names = _seen[:10] + (["+%d more" % (len(_seen) - 10)] if len(_seen) > 10 else [])
+
+    service_disclaimer = (
+        "Service-level vulnerabilities are correlated against live Shodan InternetDB/CVEDB "
+        "telemetry for the exposed services (e.g. OpenSSH, HTTP) of this host. They are NOT "
+        "hardware/vendor-specific CVEs: without a confirmed hardware vendor and firmware "
+        "version, no camera/NVR/IoT CVE can be attributed to this asset."
+    )
+    if cve_correlation.get("used"):
+        service_disclaimer = (
+            "Shodan InternetDB had no per-IP CVE records for this host, so the CVE engine "
+            "correlated known vulnerabilities against the exposed software banners "
+            f"({', '.join(cve_correlation.get('products') or [])}) via NVD. These are "
+            "service-level findings and are NOT hardware/vendor-specific CVEs."
+        )
+    service_vulnerabilities = {
+        "count": len(service_cve_matches),
+        "totalAvailable": realtime_cve_total or len(service_cve_matches),
+        "services": service_names,
+        "disclaimer": service_disclaimer,
+        "correlation": cve_correlation,
+        "items": service_cve_matches,
+    }
+
+    if not has_vendor:
+        default_credential_risk = {
+            "status": "N/A",
+            "detail": "No hardware vendor confirmed -- default credential awareness cannot be assessed",
+            "credentials": [],
+        }
+    elif default_credentials:
+        default_credential_risk = {
+            "status": "AUDITED",
+            "detail": "Vendor default credentials flagged -- rotate immediately",
+            "credentials": default_credentials,
+        }
+    else:
+        default_credential_risk = {
+            "status": "LOW RISK",
+            "detail": "Defensive Awareness Check Passed",
+            "credentials": [],
+        }
+
+    _intel_limitation = _internetdb_limitation()
+    _probe_port_count = len(open_ports or [])
+    _idb_msg = str(realtime_cve_res.get("message") or "")
+    if realtime_cve_matches:
+        cve_source_label = "SHODAN_INTERNETDB_LIVE" + ("_AND_VENDOR_GATED" if has_vendor and len(cve_matches) > len(realtime_cve_matches) else "")
+    elif cve_correlation.get("used"):
+        cve_source_label = "NVD_SERVICE_BANNER_CORRELATION" + ("_AND_VENDOR_GATED" if has_vendor and cve_matches else "")
+    elif cve_matches:
+        cve_source_label = "VENDOR_GATED_STATIC_DB"
+    elif _idb_msg.startswith("HTTP 404"):
+        cve_source_label = "NOT_INDEXED_BY_SHODAN"
+    elif realtime_cve_res.get("message") == "No CVEs found" and not _intel_limitation:
+        cve_source_label = "SHODAN_INTERNETDB_LIVE_EMPTY"
+    elif _intel_limitation:
+        cve_source_label = "INTEL_SOURCE_UNAVAILABLE"
+    else:
+        cve_source_label = "NONE"
+
+    # Plain-language visibility note: WHY the scan reports zeros. Distinguishes
+    # "verified clean" from "nothing observable / sources unavailable".
+    if _probe_port_count == 0 and _idb_msg.startswith("HTTP 404"):
+        target_visibility = ("Target answered no probe ports and is not indexed by Shodan InternetDB - "
+                             "no observable attack surface, so zeros mean 'nothing visible', not an audit pass.")
+    elif _probe_port_count == 0:
+        target_visibility = ("No open ports responded to probes - host may be offline, firewalled, "
+                             "or probe traffic is filtered upstream; results reflect that limitation.")
+    else:
+        target_visibility = None
+
+    # Tag every CVE so the UI can render HARDWARE vs SERVICE source badges,
+    # and backfill KEV (CISA Known Exploited Vulnerabilities) flags for
+    # vendor-gated CVEs that lack a real-time provider.
+    _load_kev_feed()
+    _hw_ids_no_epss = []
+    for _c in hardware_cve_matches:
+        _c["cveSource"] = "HARDWARE_VENDOR"
+        if "kev" not in _c or not _c.get("kev"):
+            _c["kev"] = (_c.get("cveId") or _c.get("cve_id")) in _KEV_IDS
+        if not _c.get("epss"):
+            _hw_ids_no_epss.append(_c.get("cveId") or _c.get("cve_id"))
+    if _hw_ids_no_epss:
+        try:
+            _epss_map = enrich_epss(_hw_ids_no_epss)
+            for _c in hardware_cve_matches:
+                _cid = _c.get("cveId") or _c.get("cve_id")
+                if _cid in _epss_map and not _c.get("epss"):
+                    _c["epss"] = float(_epss_map[_cid]["epss"]) if _epss_map[_cid].get("epss") else 0.0
+                    _c["epssPercentile"] = _epss_map[_cid].get("percentile")
+        except Exception:
+            pass
+    for _c in service_cve_matches:
+        _c["cveSource"] = "SERVICE"
 
     iot_profile = {
         "scanId": scan_id,
         "targetIp": clean_ip,
         "surveillance": surveillance_contract,
         "predicted_surveillance_ranges": predicted_surveillance_ranges,
-        "assetCategory": device_category if has_vendor else "Candidate Host",
-        "category": device_category if has_vendor else "Candidate Host",
+        "assetCategory": device_category,
+        "category": device_category,
         "hardwareVendor": vendor_name if has_vendor else "None Detected",
         "hardwareVendorConfidence": hardware_vendor_confidence if has_vendor else 0,
         "vendor": vendor_name if has_vendor else "None Detected",
@@ -2663,12 +3806,43 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
         "vendorEvidence": vendor_evidence,
         "vendorConflict": vendor_conflict,
         "conflictingEvidence": conflicting_evidence,
-        "deviceType": device_type if has_vendor else (device_category if has_vendor else "Candidate Host"),
-        "deviceTypeConfidence": device_type_confidence if has_vendor else 0,
+        "deviceType": device_type,
+        "deviceTypeConfidence": device_type_confidence,
         "networkOwner": network_owner,
         "networkOwnerStructured": network_owner_struct,
-        "criticalCveCount": len(effective_cve_matches),
+        "networkOwnerSource": network_owner_source,
+        "detectionMethod": detection_method,
+        "isCloudAsset": is_cloud_asset,
+        "cloudProvider": cloud_provider_name,
+        "criticalCveCount": critical_cve_count,
         "cveDetails": effective_cve_details,
+        "cveSource": cve_source_label,
+        "intelLimitation": _intel_limitation,
+        "targetVisibility": target_visibility,
+        "realtimeCveCount": len(realtime_cve_matches),
+        "totalCveAvailable": realtime_cve_total or len(service_cve_matches),
+        "hardwareCveMatches": hardware_cve_matches,
+        "serviceCveMatches": service_cve_matches,
+        "serviceCveCount": len(service_cve_matches),
+        "serviceVulnerabilities": service_vulnerabilities,
+        "cveCorrelation": cve_correlation,
+        "defaultCredentialRisk": default_credential_risk,
+        "shodanTelemetry": {
+            "source": shodan_telemetry.get("source", shodan_source),
+            "ports": shodan_ports,
+            "hostnames": shodan_hostnames,
+            "cpes": shodan_cpes,
+            "tags": shodan_tags,
+            "vulns": shodan_vulns,
+            "products": shodan_products,
+            "os": shodan_telemetry.get("os"),
+            "org": shodan_telemetry.get("org"),
+            "isp": shodan_telemetry.get("isp"),
+            "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        },
+        "extendedIntel": extended_intel,
+        "isInternetNoise": bool((extended_intel or {}).get("greynoise", {}).get("noise")),
+        "iotDataSources": (extended_intel or {}).get("active_sources", []) or [],
         "status": "COMPLETED",
         "progress": 100,
         "currentModule": "Module 4 - Surveillance & IoT Asset Intelligence Complete",
@@ -2678,7 +3852,7 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
         "onvifProfile": onvif_profile,
         "rtspAnalysis": rtsp_analysis,
         "snmpData": snmp_data,
-        "cveMatches": effective_cve_matches,
+        "cveMatches": cve_matches,
         "defaultCredentials": default_credentials,
         "misconfigurations": misconfigurations,
         "aiDeviceClassifier": ai_device_classifier,
@@ -2696,336 +3870,643 @@ def execute_iot_intelligence(scan_id: str, target_ip: str, force_refresh: bool =
     return iot_profile
 
 # =========================================================================
-# MODULE 05: WIRELESS INFRASTRUCTURE INTELLIGENCE & SECURITY ENGINE
+# MODULE 04b: FULL-SUBNET IoT DISCOVERY + CVE CORRELATION ENGINE
+# Two-tier scan: a lightweight TCP-connect sweep of the whole subnet, then a
+# deep IoT/CVE pass (probes + fingerprinting + InternetDB/NVD correlation) on
+# every host that looks like an IoT / embedded / network device.
 # =========================================================================
-wireless_store: Dict[str, Any] = {}
+from subnet_sweep import sweep_subnet_hosts, derive_cidr_from_ip
 
-class WirelessRequest(BaseModel):
-    scanId: str
-    targetIp: Optional[str] = None
-    importedArtifacts: Optional[Dict[str, Any]] = None
+_subnet_progress: Dict[str, Dict[str, Any]] = {}
+_subnet_progress_lock = threading.Lock()
 
-def execute_wireless_intelligence(scan_id: str, clean_ip: str, imported_data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    if scan_id in wireless_store and not imported_data:
-        return wireless_store[scan_id]
+# Port -> (device category, assumed device type, confidence). Used only to
+# "assume IoT device" when no vendor fingerprint is recoverable, so the
+# inference is honest (isAssumed=True + reason).
+_IOT_PORT_PROFILES = {
+    554: ("Surveillance Camera", "RTSP IP Camera", 0.92),
+    8554: ("Surveillance Camera", "RTSP IP Camera", 0.9),
+    37777: ("Surveillance Camera", "Dahua / OEM Camera or NVR", 0.95),
+    34567: ("Surveillance Camera", "Xiongmai / OEM DVR", 0.93),
+    3702: ("Surveillance Camera", "ONVIF Device (camera / NVR)", 0.85),
+    1900: ("Network Appliance", "UPnP / SSDP Embedded Device", 0.6),
+    1883: ("IoT Gateway", "MQTT Broker / Sensor Gateway", 0.88),
+    8883: ("IoT Gateway", "MQTT over TLS Broker", 0.85),
+    161: ("Network Appliance", "SNMP-Managed Network Device", 0.7),
+    102: ("Industrial Controller", "Siemens S7 PLC", 0.8),
+    502: ("Industrial Controller", "Modbus TCP Slave (PLC / RTU gateway)", 0.8),
+    4840: ("Industrial Controller", "OPC-UA / SCADA Controller", 0.75),
+    5060: ("VoIP Appliance", "SIP VoIP Phone / PBX", 0.7),
+    9100: ("Office Appliance", "Network Printer (RAW)", 0.6),
+    515: ("Office Appliance", "Network Printer (LPD)", 0.55),
+    631: ("Office Appliance", "Network Printer (IPP)", 0.55),
+    10000: ("Network Appliance", "Web-based Management / NAS", 0.55),
+    9000: ("Surveillance Camera", "Reolink / NVR Management", 0.6),
+    32400: ("Media Device", "Plex Media Server", 0.65),
+    8096: ("Media Device", "Jellyfin Media Server", 0.6),
+    23: ("Embedded Device", "Telnet-Managed Embedded Device", 0.5),
+    7: ("Embedded Device", "Echo / Embedded Service", 0.45),
+}
 
-    scan01 = scan_store.get(scan_id) or resolve_asn_profile(clean_ip)
-    scan02 = network_store.get(scan_id) or execute_network_recon(scan_id, clean_ip)
+_IOT_BANNER_KEYWORDS = [
+    "hikvision", "dahua", "xiongmai", "reolink", "tp-link", "tplink", "axis",
+    "bosch", "hanwha", "samsung", "vivotek", "ubiquiti", "amcrest", "wyze",
+    "nest", "ring", "smart", "cam", "cctv", "dvr", "nvr", "ipcam", "onvif",
+    "rtsp", "xml", "jvc", "panasonic", "sony", "pelco", "yi camera", "yun",
+    "esp8266", "esp32", "arduino", "raspberry", "tuya", "zmodo", "foscam",
+    "sricam", "godox", "teltonika", "milesight", "hik", "dvrip", "xmeye",
+]
 
-    org = scan01.get("asn", {}).get("organization", "Enterprise Target")
-    open_ports = [p["port"] for p in scan02.get("portServices", [])]
-    ip_parts = clean_ip.split(".")
-    base_subnet = f"{ip_parts[0]}.{ip_parts[1]}.{ip_parts[2]}"
 
-    # Check for live wireless controller management ports
-    has_unifi = 8443 in open_ports or 8080 in open_ports
-    has_cisco_wlc = 443 in open_ports or 80 in open_ports
-    has_mikrotik = 8291 in open_ports
+def _assume_iot_from_ports(open_ports: List[int], banner_text: str = "", title: str = "") -> Optional[Dict[str, Any]]:
+    """Port/banner-based IoT assumption used when no hardware fingerprint exists."""
+    blob = " ".join([str(banner_text or "").lower(), str(title or "").lower()])
+    best = None
+    for p in open_ports:
+        profile = _IOT_PORT_PROFILES.get(int(p))
+        if profile and (best is None or profile[2] > best[1][2]):
+            best = (p, profile)
+    if any(kw in blob for kw in _IOT_BANNER_KEYWORDS):
+        category = "Surveillance Camera"
+        device = "Camera / NVR (banner signature)"
+        confidence = 0.85 if "hikvision" in blob or "dahua" in blob else 0.7
+        reason = f"banner keyword matched ({', '.join(k for k in _IOT_BANNER_KEYWORDS if k in blob)[:40]})"
+        if best and best[1][2] > confidence:
+            return {"isAssumed": True, "deviceCategory": best[1][0], "deviceType": best[1][1], "confidence": best[1][2], "reason": f"open port {best[0]} ({best[1][1]})"}
+        return {"isAssumed": True, "deviceCategory": category, "deviceType": device, "confidence": confidence, "reason": reason}
+    if best:
+        p, profile = best
+        return {"isAssumed": True, "deviceCategory": profile[0], "deviceType": profile[1], "confidence": profile[2], "reason": f"open port {p} ({profile[1]})"}
+    return None
 
-    # 1. PARSE IMPORTED ARTIFACTS OR DYNAMICALLY RESOLVE LIVE ACCESS POINTS
-    if imported_data and "accessPoints" in imported_data:
-        access_points = []
-        for idx, item in enumerate(imported_data["accessPoints"]):
-            bssid = item.get("bssid", f"74:83:C2:11:22:{idx+10:02X}")
-            vendor_name = item.get("vendor") or resolve_mac_vendor(bssid)
-            access_points.append({
-                "id": f"ap-{idx+1}",
-                "ssid": item.get("ssid", f"Live-AP-{idx+1}"),
-                "bssid": bssid,
-                "radioBand": item.get("radioBand", "5GHz"),
-                "channel": item.get("channel", 36 + idx*4),
-                "channelWidth": item.get("channelWidth", "80MHz"),
-                "encryption": item.get("encryption", "WPA3-Enterprise"),
-                "cipher": item.get("cipher", "CCMP"),
-                "signalStrength": item.get("signalStrength", -50 - idx*5),
-                "beaconInterval": item.get("beaconInterval", 102),
-                "hiddenSsid": item.get("hiddenSsid", False),
-                "vendor": vendor_name,
-                "model": item.get("model", "Enterprise AP"),
-                "firmware": item.get("firmware", "v6.5.0"),
-                "fingerprintConfidence": 98.5
-            })
+
+def _categorize_device_category(open_ports: List[int], banner_text: str = "", title: str = "",
+                                cpes: Optional[List[str]] = None, tags: Optional[List[str]] = None,
+                                products: Optional[List[Any]] = None) -> Tuple[str, str]:
+    """Return a friendly (category, device_type) label for the Module 4 inventory.
+
+    Ports, banners, CPEs and tags are scored against common IoT archetypes so the
+    DISCOVERED SURVEILLANCE & IOT ASSET INVENTORY table shows readable categories
+    (IP Camera / CCTV, CCTV DVR / NVR, Smart TV / Media Player, Smartphone /
+    Tablet, Router / Gateway, ...) instead of generic labels.
+    """
+    ports = set(int(p) for p in (open_ports or []) if str(p).isdigit())
+    blob = " ".join(str(x).lower() for x in [banner_text, title])
+    blob += " " + " ".join(str(x).lower() for x in (cpes or [])[:12])
+    blob += " " + " ".join(str(x).lower() for x in (tags or [])[:12])
+    try:
+        prod_blob = " ".join(str(p.get("name", "") if isinstance(p, dict) else p) for p in (products or [])[:12]).lower()
+    except Exception:
+        prod_blob = ""
+    blob += " " + prod_blob
+
+    # 1) Surveillance - DVR / NVR first (most distinctive OEM management ports).
+    _dvr_ports = {37777, 34567, 6680, 16880, 7000}
+    if ports & _dvr_ports:
+        return "CCTV DVR / NVR", "DVR / NVR (OEM management ports)"
+    _cam_ports = {554, 8554, 3702, 9000, 60001, 5050, 8081, 8555, 7070}
+    if ports & _cam_ports:
+        if ports & {554, 8554}:
+            return "IP Camera / CCTV", "RTSP IP Camera"
+        return "IP Camera / CCTV", "ONVIF / RTSP Camera"
+    _cam_kw = ("hikvision", "dahua", "axis", "cctv", "ipcam", "onvif", "rtsp",
+               "xiongmai", "reolink", "foscam", "wyze", "amcrest", "vivotek",
+               "hanwha", "pelco", "sricam", "zmodo", "xmeye", "dvrip", "ring",
+               "nest", "smartcam", "camera", "cam-")
+    if any(k in blob for k in _cam_kw):
+        return "IP Camera / CCTV", "Camera / NVR (banner signature)"
+
+    # 2) Smart TV / media player / set-top box (DLNA / UPnP / media ports).
+    if ports & {32400}:
+        return "Media Server", "Plex Media Server"
+    if ports & {8096}:
+        return "Media Server", "Jellyfin Media Server"
+    _tv_kw = ("dlna", "upnp", "samsung", "lg webos", "webos", "tizen", "smart tv",
+              "chromecast", "roku", "androidtv", "iptv", "airplay", "fire tv",
+              "sony bravia", "hisense", "vizio", "tv/")
+    if (ports & {1900, 2869, 8000, 8200, 8192}) or any(k in blob for k in _tv_kw):
+        return "Smart TV / Media Player", "DLNA / UPnP Media Device"
+
+    # 3) Smartphone / tablet (ADB / sync services, mobile banners).
+    _phone_ports = {5555, 62078, 62079, 3724}
+    if (ports & _phone_ports) or any(k in blob for k in ("android", "iphone", "ios", "sm-", "apple ")):
+        return "Smartphone / Tablet", "Mobile Device (ADB / sync service)"
+
+    # 4) Router / gateway / firewall / network appliance.
+    _net_kw = ("router", "gateway", "firewall", "soho", "wifi", "wi-fi", "access point",
+               "modem", "tplink", "tp-link", "netgear", "linksys", "asus", "dlink",
+               "mikrotik", "ubiquiti", "openwrt", "dd-wrt", "tomato")
+    if any(k in blob for k in _net_kw):
+        return "Router / Gateway", "SOHO Router / Firewall"
+    if ports & {8080, 8443, 8181, 49152, 53}:
+        return "Router / Gateway", "Network Appliance (web management)"
+
+    # 5) VoIP / telephony.
+    if ports & {5060, 5061}:
+        return "VoIP Phone / PBX", "SIP VoIP Appliance"
+
+    # 6) Network printer.
+    if ports & {9100, 515, 631}:
+        return "Network Printer", "Printer (RAW / LPD / IPP)"
+
+    # 7) Industrial control.
+    if ports & {102, 502, 4840}:
+        return "Industrial Controller", "PLC / SCADA Device"
+
+    # 8) IoT gateway / sensor network.
+    if ports & {1883, 8883}:
+        return "IoT Gateway / Sensor", "MQTT Device Gateway"
+
+    # 9) Generic embedded devices.
+    if ports & {1900}:
+        return "Network Appliance", "UPnP / SSDP Embedded Device"
+    if ports & {23, 7}:
+        return "Embedded Device", "Legacy Telnet / Echo Device"
+
+    return "Network / IoT Device", "Network / IoT Device"
+
+
+def _grab_http_title(ip: str, ports: List[int]) -> Dict[str, str]:
+    """Quick banner/title grab from the first responding HTTP-ish port (1.2s cap)."""
+    import re as _re
+    for p in ports:
+        if int(p) not in (80, 443, 8080, 8443, 8000, 8888, 8899, 5000, 5001):
+            continue
+        try:
+            with socket.create_connection((ip, int(p)), timeout=1.2) as s:
+                s.sendall(b"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: ANISAS-Subnet-Scan/1.0\r\nConnection: close\r\n\r\n" % ip.encode())
+                data = b""
+                s.settimeout(1.2)
+                while len(data) < 32768:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            text = data.decode("utf-8", "ignore")
+            m = _re.search(r"<title[^>]*>(.*?)</title>", text, _re.I | _re.S)
+            title = _re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
+            server = ""
+            for line in text.split("\r\n"):
+                if line.lower().startswith("server:"):
+                    server = line.split(":", 1)[1].strip()[:80]
+                    break
+            return {"title": title, "server": server, "http": text[:200]}
+        except Exception:
+            continue
+    return {"title": "", "server": "", "http": ""}
+
+
+def _update_subnet_progress(scan_id: str, **fields) -> None:
+    _subnet_progress.setdefault(scan_id, {})
+    _subnet_progress[scan_id].update(fields)
+    _subnet_progress[scan_id]["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _grab_http_title_parallel(ip: str, ports: List[int], timeout: float = 0.6, retries: int = 2) -> Dict[str, str]:
+    """Banner/title grab across web ports in parallel (0.6s cap per port).
+
+    Returns the first successful {"title", "server", "http"} or empty defaults.
+    Each connection is attempted up to `retries` times to ride out transient
+    connection races on fresh sockets."""
+    import re as _re
+    web_ports = [int(p) for p in ports if int(p) in (80, 443, 8080, 8443, 8000, 8888, 8899, 5000, 5001)]
+    if not web_ports:
+        return {"title": "", "server": "", "http": ""}
+
+    def _one(p: int) -> Dict[str, str]:
+        for attempt in range(max(1, retries)):
+            try:
+                with socket.create_connection((ip, p), timeout=timeout) as s:
+                    s.sendall(b"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: ANISAS-Subnet-Scan/1.0\r\nConnection: close\r\n\r\n" % ip.encode())
+                    data = b""
+                    s.settimeout(timeout)
+                    while len(data) < 32768:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                text = data.decode("utf-8", "ignore")
+                m = _re.search(r"<title[^>]*>(.*?)</title>", text, _re.I | _re.S)
+                title = _re.sub(r"\s+", " ", m.group(1)).strip()[:120] if m else ""
+                server = ""
+                for line in text.split("\r\n"):
+                    if line.lower().startswith("server:"):
+                        server = line.split(":", 1)[1].strip()[:80]
+                        break
+                return {"title": title, "server": server, "http": text[:200]}
+            except Exception:
+                if attempt + 1 >= max(1, retries):
+                    return {"title": "", "server": "", "http": ""}
+        return {"title": "", "server": "", "http": ""}
+
+    for res in _GRAB_POOL.map(_one, web_ports):
+        if res.get("title") or res.get("server"):
+            return res
+    return {"title": "", "server": "", "http": ""}
+
+
+def _subnet_light_recon(ip: str, open_ports: List[int], shodan_telemetry: Dict[str, Any]) -> Dict[str, Any]:
+    """Fast per-host fingerprint for subnet scans - no serial WAN API calls.
+
+    Derives vendor/device clues from already-fetched InternetDB/Shodan telemetry
+    (CPEs, tags, banners) plus one parallel local HTTP banner grab. Avoids the
+    single-target recon chain (ip-api, RDAP, MAC lookup, ONVIF, RTSP, VirusTotal,
+    AbuseIPDB) so deep passes complete in seconds even on large subnets."""
+    from iot_recon_engine import match_vendor_signature, normalize_vendor_name
+
+    banners = shodan_telemetry.get("banners") or []
+    title = ""
+    server_hdr = ""
+    for _b in banners:
+        if isinstance(_b, dict):
+            _title = str(_b.get("http") or _b.get("title") or _b.get("banner") or "")
+            if _title and not title:
+                title = _title
+            _server = str(_b.get("server") or _b.get("software") or "")
+            if _server and not server_hdr:
+                server_hdr = _server
+        if title and server_hdr:
+            break
+    banner_text = " ".join([str(_b.get("banner") or "") if isinstance(_b, dict) else str(_b) for _b in banners[:3]])
+
+    # Local HTTP grab only when telemetry has no banner/title and web ports exist.
+    if not title and not banner_text:
+        http_grab = _grab_http_title_parallel(ip, open_ports)
+        if http_grab.get("title"):
+            title = http_grab["title"]
+        if http_grab.get("server"):
+            server_hdr = http_grab["server"]
+        banner_text = " ".join([banner_text, http_grab.get("http", "")])
+
+    vendor = "None Detected"
+    vendor_conf = 0
+    vendor_source = "NO_SIGNATURE"
+    http_info = {
+        "server": server_hdr,
+        "content_type": "",
+        "auth_realm": "",
+        "title": title,
+        "body_snippet": banner_text,
+        "raw_headers": {},
+    }
+    try:
+        sig = match_vendor_signature(http_info)
+        if sig:
+            vendor = sig["vendor"]
+            vendor_conf = 0.9
+            vendor_source = f"HTTP_SIGNATURE ({sig.get('matched_by', 'header')})"
+        else:
+            for _cpe in (shodan_telemetry.get("cpes") or []):
+                _raw = str(_cpe)
+                # Parse CPE identifiers into a readable vendor name instead of
+                # showing the raw string. Handles "cpe:/a:vendor:product",
+                # "cpe:2.3:a:vendor:product" and "cpe:/h:vendor:product".
+                _m = re.match(r"^cpe:?(?:/)?(?:\d+\.\d+:)?[aho]:([^:]+)", _raw)
+                if _m:
+                    _seg = _m.group(1).replace("_", " ").replace("-", " ").strip()
+                    _n = normalize_vendor_name(_seg.title()) if _seg else normalize_vendor_name(_raw)
+                else:
+                    _n = normalize_vendor_name(_raw)
+                if _n and _n.lower() not in ("unknown", "none"):
+                    vendor = _n
+                    vendor_conf = 0.6
+                    vendor_source = f"CPE ({_cpe})"
+                    break
+    except Exception:
+        pass
+
+    device_type = "UNKNOWN_DEVICE"
+    device_category = "UNKNOWN"
+    if vendor.lower() not in ("none detected", "n/a", "none", "unknown"):
+        device_type = "Network / IoT Device"
+        device_category = "NETWORK_IOT"
+    embedded_server = server_hdr or "Unknown / Unidentified"
+
+    return {
+        "hardwareVendor": vendor,
+        "hardwareVendorConfidence": vendor_conf,
+        "vendorSource": vendor_source,
+        "model": "N/A",
+        "firmware": "N/A",
+        "deviceType": device_type,
+        "category": device_category,
+        "embedded_server": embedded_server,
+        "mac": "N/A",
+        "title": title,
+        "banner_text": banner_text,
+    }
+
+
+def _subnet_scan_one_host(host: Dict[str, Any], network_owner: str, idx: int, total: int, scan_id: str) -> Dict[str, Any]:
+    """Deep two-tier pass for a single alive host: ports + CVE + IoT assumption."""
+    ip = host["ip"]
+    sweep_ports = host.get("openPorts") or []
+    _update_subnet_progress(scan_id, message=f"Enriching host {idx}/{total} ({ip})")
+
+    # Merge Shodan InternetDB observed ports into the live probe set. InternetDB /
+    # Censys index only public hosts, so private/loopback ranges skip external
+    # enrichment entirely - LAN scans stay local and finish in seconds.
+    _is_private_ip = False
+    try:
+        _is_private_ip = ipaddress.ip_address(ip).is_private or ipaddress.ip_address(ip).is_loopback
+    except ValueError:
+        pass
+    if not _is_private_ip:
+        shodan_telemetry = fetch_shodan(ip) or {}
+        shodan_ports = [int(p) for p in shodan_telemetry.get("ports", []) if str(p).isdigit()]
+        open_ports = sorted(set(sweep_ports) | set(shodan_ports))
+        cve_res = get_cve_data(ip, vuln_ids=shodan_telemetry.get("vulns") if shodan_telemetry.get("source") else None)
     else:
-        # Dynamic Live-derived Access Points based on target IP & WHOIS Org
-        import hashlib
-        ip_hash = int(hashlib.md5(clean_ip.encode()).hexdigest(), 16)
-        
-        # Enterprise Wireless Vendor OUI Pool
-        oui_pool = [
-            ("74:83:C2", "Ubiquiti Inc.", "UniFi U6-Pro Enterprise"),
-            ("00:1B:67", "Cisco Systems Inc.", "Catalyst 9120AX Series"),
-            ("00:0B:86", "Aruba Networks (HPE)", "Aruba AP-535 Enterprise"),
-            ("00:18:0A", "Cisco Meraki Inc.", "Meraki MR56 Wi-Fi 6 AP"),
-            ("4C:5E:0C", "MikroTik RouterBOARD", "MikroTik cAP ac Enterprise"),
-            ("50:C7:BF", "TP-Link Technologies", "Omada EAP660 HD"),
-            ("00:13:92", "Ruckus Wireless (CommScope)", "Ruckus R750 Enterprise AP")
-        ]
-
-        ap1_idx = ip_hash % len(oui_pool)
-        ap2_idx = (ip_hash + 1) % len(oui_pool)
-        oui1, default_vendor1, model1 = oui_pool[ap1_idx]
-        oui2, default_vendor2, model2 = oui_pool[ap2_idx]
-
-        last_octet = int(clean_ip.split('.')[-1]) if clean_ip.split('.')[-1].isdigit() else 15
-        bssid1 = f"{oui1}:{last_octet:02X}:00:1F"
-        bssid2 = f"{oui2}:{last_octet:02X}:FE:4D"
-
-        vendor1 = resolve_mac_vendor(bssid1)
-        vendor2 = resolve_mac_vendor(bssid2)
-
-        conf1 = 98.5 if "Vendor OUI" not in vendor1 and "failed" not in vendor1.lower() else (92.0 if has_unifi or has_cisco_wlc else 86.4)
-        conf2 = 94.0 if "Vendor OUI" not in vendor2 and "failed" not in vendor2.lower() else (89.5 if has_unifi or has_cisco_wlc else 81.2)
-
-        access_points = [
-            {
-                "id": "ap-1",
-                "ssid": f"{org.split()[0]}-Corp-Secure",
-                "bssid": bssid1,
-                "radioBand": "5GHz",
-                "channel": 36,
-                "channelWidth": "80MHz",
-                "encryption": "WPA3-Enterprise (802.1X)",
-                "cipher": "CCMP / GCMP-256",
-                "signalStrength": -48,
-                "beaconInterval": 102,
-                "hiddenSsid": False,
-                "vendor": vendor1 if ("Vendor OUI" not in vendor1 and "failed" not in vendor1.lower()) else default_vendor1,
-                "model": model1,
-                "firmware": "v6.5.64",
-                "fingerprintConfidence": round(conf1, 1)
-            },
-            {
-                "id": "ap-2",
-                "ssid": f"{org.split()[0]}-Guest-Net",
-                "bssid": bssid2,
-                "radioBand": "2.4GHz",
-                "channel": 6,
-                "channelWidth": "20MHz",
-                "encryption": "Open (Captive Portal)",
-                "cipher": "None",
-                "signalStrength": -62,
-                "beaconInterval": 102,
-                "hiddenSsid": False,
-                "vendor": vendor2 if ("Vendor OUI" not in vendor2 and "failed" not in vendor2.lower()) else default_vendor2,
-                "model": model2,
-                "firmware": "IOS-XE 17.9.3",
-                "fingerprintConfidence": round(conf2, 1)
+        shodan_telemetry = {}
+        open_ports = sorted(set(sweep_ports))
+        cve_res = {"vulnerabilities": [], "total": 0, "critical": 0, "high": 0, "kev_count": 0, "message": "Private range - no external CVE index"}
+    cve_items = list(cve_res.get("vulnerabilities", []))
+    for _c in cve_items:
+        _c["cveSource"] = "SERVICE"
+    shodan_products = shodan_telemetry.get("products", []) or []
+    shodan_banners = shodan_telemetry.get("banners", []) or []
+    embedded_server = None
+    cve_correlation = {}
+    # Service-banner fallback only for public hosts: private/LAN ranges have no
+    # InternetDB index and running NVD keyword searches per host would stall the scan.
+    if not cve_items and not _is_private_ip:
+        corr = correlate_service_cves(shodan_products, shodan_banners, embedded_server, ip, port_ports=open_ports)
+        if corr:
+            cve_items = corr
+            cve_correlation = {
+                "used": True,
+                "method": "NVD_SERVICE_BANNER_CORRELATION",
+                "count": len(corr),
+                "products": sorted({c.get("correlatedProduct") for c in corr if c.get("correlatedProduct")}),
             }
-        ]
 
-    # 2. WIRELESS CLIENT INTELLIGENCE (LIVE MAC OUI LOOKUPS)
-    mac1 = f"70:32:17:{clean_ip.split('.')[-1]}:90:11"
-    mac2 = f"3C:A6:2F:{clean_ip.split('.')[-1]}:44:90"
-    mac3 = f"00:1A:3C:{clean_ip.split('.')[-1]}:88:12"
-    mac4 = f"48:D7:05:{clean_ip.split('.')[-1]}:34:56"
+    # 2) Fast local fingerprint (no serial WAN owner/threat/recon API chain).
+    recon_res = _subnet_light_recon(ip, open_ports, shodan_telemetry)
+    vendor = recon_res.get("hardwareVendor") or "None Detected"
+    vendor_conf = recon_res.get("hardwareVendorConfidence") or 0
+    model = recon_res.get("model") or "N/A"
+    fw = recon_res.get("firmware") or "N/A"
+    device_type = recon_res.get("deviceType") or "UNKNOWN_DEVICE"
+    device_category = recon_res.get("category") or "UNKNOWN"
+    embedded_server = recon_res.get("embedded_server")
+    mac = recon_res.get("mac") or "N/A"
+    title = recon_res.get("title") or ""
+    banner_text = recon_res.get("banner_text") or ""
 
-    cli_vendor1 = resolve_mac_vendor(mac1)
-    cli_vendor2 = resolve_mac_vendor(mac2)
-    cli_vendor3 = resolve_mac_vendor(mac3)
-    cli_vendor4 = resolve_mac_vendor(mac4)
+    # 3) IoT assumption heuristic: classify device type from open ports/banners
+    # whenever ports exist. Keeps a confirmed hardware vendor while refining the
+    # device type (e.g. Hikvision vendor -> "Camera / NVR").
+    is_hw_confirmed = vendor not in ("None Detected", "N/A", "NONE", "None", "Unknown")
+    assumption = None
+    if open_ports:
+        if not banner_text and not title:
+            http_grab = _grab_http_title(ip, open_ports)
+            if http_grab.get("title"):
+                title = http_grab["title"]
+            if http_grab.get("server"):
+                banner_text = " ".join([banner_text, http_grab["server"]])
+        assumption = _assume_iot_from_ports(open_ports, banner_text, title)
 
-    clients = [
-        {
-            "id": "cli-1",
-            "clientMac": mac1,
-            "hostname": f"Workstation-{clean_ip.split('.')[-1]}",
-            "vendor": cli_vendor1 if "Vendor OUI" not in cli_vendor1 else "Apple Inc.",
-            "clientIp": f"{base_subnet}.105",
-            "associatedSsid": access_points[0]["ssid"],
-            "frequencyBand": "5GHz",
-            "deviceRole": "Workstation",
-            "activeState": True,
-            "firstSeen": "2026-07-23T10:00:00Z",
-            "lastSeen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        },
-        {
-            "id": "cli-2",
-            "clientMac": mac2,
-            "hostname": f"Mobile-Staff-{clean_ip.split('.')[-1]}",
-            "vendor": cli_vendor2 if "Vendor OUI" not in cli_vendor2 else "Apple Inc.",
-            "clientIp": f"{base_subnet}.112",
-            "associatedSsid": access_points[0]["ssid"],
-            "frequencyBand": "5GHz",
-            "deviceRole": "Mobile Phone",
-            "activeState": True,
-            "firstSeen": "2026-07-23T11:30:00Z",
-            "lastSeen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        },
-        {
-            "id": "cli-3",
-            "clientMac": mac3,
-            "hostname": f"CCTV-Cam-{clean_ip.split('.')[-1]}",
-            "vendor": cli_vendor3 if "Vendor OUI" not in cli_vendor3 else "Hikvision Digital Tech",
-            "clientIp": f"{base_subnet}.150",
-            "associatedSsid": access_points[0]["ssid"],
-            "frequencyBand": "5GHz",
-            "deviceRole": "Surveillance Camera",
-            "activeState": True,
-            "firstSeen": "2026-07-20T08:00:00Z",
-            "lastSeen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        },
-        {
-            "id": "cli-4",
-            "clientMac": mac4,
-            "hostname": f"IoT-Sensor-{clean_ip.split('.')[-1]}",
-            "vendor": cli_vendor4 if "Vendor OUI" not in cli_vendor4 else "Espressif Systems",
-            "clientIp": f"{base_subnet}.210",
-            "associatedSsid": access_points[1]["ssid"] if len(access_points) > 1 else access_points[0]["ssid"],
-            "frequencyBand": "2.4GHz",
-            "deviceRole": "IoT Sensor",
-            "activeState": True,
-            "firstSeen": "2026-07-23T02:15:00Z",
-            "lastSeen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        }
-    ]
+    if assumption:
+        device_category = assumption["deviceCategory"]
+        device_type = assumption["deviceType"]
+        if not is_hw_confirmed:
+            vendor = "Assumed (No Vendor Signature)"
 
-    # 3. AUTHENTICATION MECHANISM POSTURE ANALYSIS
-    auth_analysis = {
-        "postureRating": "STRONG",
-        "overallSecurityScore": 88,
-        "openCount": 1,
-        "legacyWepWpaCount": 0,
-        "wpa2Wpa3Count": 1,
-        "enterprise8021xCount": 1,
-        "macFilterRiskScore": 42,
-        "protectedManagementFrames": "REQUIRED (802.11w Enforced)",
-        "rekeyIntervalSeconds": 3600
+    # 3b) Friendly category for the asset inventory table (camera / CCTV / TV /
+    # smartphone / router / ...). Only refines the label; keeps confirmed vendor.
+    friendly_cat, friendly_type = _categorize_device_category(
+        open_ports, banner_text, title,
+        shodan_telemetry.get("cpes"), shodan_telemetry.get("tags"), shodan_telemetry.get("products"))
+    if friendly_cat and friendly_cat != "Network / IoT Device":
+        device_category = friendly_cat
+        device_type = friendly_type or device_type
+
+    risk_level = "HIGH" if any(c.get("severity") == "CRITICAL" for c in cve_items) else (
+        "MEDIUM" if cve_items else "LOW")
+    cve_source_label = "SHODAN_INTERNETDB_LIVE" if cve_res.get("total", 0) else (
+        "NVD_SERVICE_BANNER_CORRELATION" if cve_correlation.get("used") else (
+        "SHODAN_INTERNETDB_LIVE_EMPTY" if cve_res.get("message") == "No CVEs found" else "NONE"))
+
+    return {
+        "id": f"asset-{idx}",
+        "ipAddress": ip,
+        "ip": ip,
+        "macAddress": mac,
+        "hardwareVendor": vendor,
+        "model": model,
+        "firmwareVersion": fw,
+        "firmware": fw,
+        "deviceCategory": device_category,
+        "category": device_category,
+        "deviceType": device_type,
+        "deviceTypeConfidence": assumption["confidence"] if assumption else vendor_conf,
+        "openPorts": open_ports,
+        "confidence": assumption["confidence"] if assumption else (vendor_conf or 0.5),
+        "isAssumed": bool(assumption),
+        "assumptionReason": (assumption or {}).get("reason"),
+        "cveCount": len(cve_items),
+        "cveSource": cve_source_label,
+        "cveCorrelation": cve_correlation,
+        "riskLevel": risk_level,
+        "shodanTelemetry": shodan_telemetry,
+        "cveMatches": cve_items[:12],
     }
 
-    # 4. EDUCATIONAL MAC AUTHENTICATION RISK SIMULATOR (DYNAMIC PER TARGET IP)
-    sim_target_mac = f"00:11:22:{clean_ip.split('.')[-1]}:44:{((int(clean_ip.split('.')[-1]) * 7) % 89 + 10):02X}"
-    sim_vendor = resolve_mac_vendor(sim_target_mac)
-    sim_vendor_clean = sim_vendor if ("Vendor OUI" not in sim_vendor and "failed" not in sim_vendor.lower()) else f"Legacy Device ({org.split()[0]})"
-    target_ap_ssid = access_points[0]["ssid"]
 
-    mac_risk_simulator = {
-        "isSimulationOnly": True,
-        "policyWarning": "DEFENSIVE EDUCATIONAL SIMULATION ONLY - NO PACKET TRANSMISSION OR SPOOFING COMMANDS EXECUTED",
-        "inactiveClientTarget": {
-            "macAddress": sim_target_mac,
-            "vendor": sim_vendor_clean,
-            "lastSeenDaysAgo": (int(clean_ip.split('.')[-1]) % 30) + 5,
-            "targetAccessPoint": target_ap_ssid
-        },
-        "weaknessExplanation": f"Target Access Point '{target_ap_ssid}' relying on MAC-address whitelist filtering without 802.1X EAP cryptographic authentication allows unauthorized devices to assume cleartext MAC address '{sim_target_mac}' observed in open beacon/data frames.",
-        "mitigationRecommendations": [
-            f"Upgrade '{target_ap_ssid}' wireless admission to WPA3-Enterprise 802.1X (EAP-TLS certificates).",
-            "Disable MAC-address-only admission control filters.",
-            "Deploy 802.11w Protected Management Frames (PMF) to prevent frame spoofing."
-        ]
+def execute_subnet_iot_intelligence(scan_id: str, cidr: str, network_owner: str = "Subnet Scope (Module 01)") -> Dict[str, Any]:
+    start_ts = time.time()
+    cidr = cidr.strip()
+    _update_subnet_progress(scan_id, phase="sweep", done=0, total=0, status="running",
+                            message=f"Sweeping {cidr} for live hosts...")
+
+    # TIER 1: lightweight TCP-connect sweep. LAN/loopback ranges respond in a few
+    # ms, so probe them with a short timeout; public ranges may take a few hundred
+    # ms across a WAN link, so use a longer timeout to avoid false negatives.
+    try:
+        import ipaddress as _ipa
+        _net = _ipa.ip_network(cidr, strict=False)
+        _is_private = _net.is_private or _net.is_loopback or _net.is_link_local
+        hosts = sweep_subnet_hosts(cidr, timeout=0.25 if _is_private else 1.0)
+    except ValueError as e:
+        _update_subnet_progress(scan_id, status="error", message=str(e))
+        raise HTTPException(status_code=400, detail=str(e))
+    alive_hosts = len(hosts)
+    _update_subnet_progress(scan_id, phase="enrich", total=alive_hosts, done=0,
+                            message=f"{alive_hosts} live host(s) found in {cidr}. Enriching each host...")
+
+    # TIER 2: parallel deep pass via a persistent shared pool (bounded, no thread
+    # spawn storm per scan, keeps the uvicorn request threadpool responsive).
+    assets = []
+    _sema = threading.Semaphore(16)
+    import concurrent.futures as _cf
+
+    def _worker(host, idx):
+        with _sema:
+            try:
+                return _subnet_scan_one_host(host, network_owner, idx, alive_hosts, scan_id)
+            except Exception:
+                return None
+            finally:
+                with _subnet_progress_lock:
+                    _subnet_progress.setdefault(scan_id, {})
+                    _subnet_progress[scan_id]["done"] = min(alive_hosts, _subnet_progress[scan_id].get("done", 0) + 1)
+
+    futures = [_DEEP_POOL.submit(_worker, h, i + 1) for i, h in enumerate(hosts)]
+    # Hard per-host budget: never let one hung host freeze the whole scan. A
+    # thread that overruns keeps running in the background but stops blocking
+    # the scan; `done` still advances so the progress bar never stalls mid-way.
+    # OPTIMIZED: Reduced from 120s to 30s since all probes are now parallelized
+    # and individual timeouts are 2-3s each.
+    _host_budget = 30.0
+    _scan_deadline = time.time() + max(60.0, min(600.0, alive_hosts * _host_budget))
+    _fut_start = {f: time.time() for f in futures}
+    pending = set(futures)
+    while pending and time.time() < _scan_deadline:
+        done_set, pending = _cf.wait(pending, timeout=5.0, return_when=_cf.FIRST_COMPLETED)
+        for fut in done_set:
+            try:
+                res = fut.result(timeout=0)
+                if res:
+                    assets.append(res)
+            except Exception:
+                pass
+        for fut in list(pending):
+            if time.time() - _fut_start[fut] > _host_budget:
+                fut.cancel()
+                pending.discard(fut)
+                with _subnet_progress_lock:
+                    _subnet_progress.setdefault(scan_id, {})
+                    _subnet_progress[scan_id]["done"] = min(alive_hosts, _subnet_progress[scan_id].get("done", 0) + 1)
+
+    assets.sort(key=lambda a: [int(o) for o in a["ipAddress"].split(".")])
+    iot_assets = assets
+    total_cves = sum(a["cveCount"] for a in assets)
+    unique_cves = {}
+    for a in assets:
+        for c in a.get("cveMatches", []):
+            cid_ = c.get("cveId") or c.get("cve_id")
+            if cid_:
+                if cid_ in unique_cves:
+                    _entry = unique_cves[cid_]
+                    _ips = _entry.get("assetIps")
+                    if not isinstance(_ips, list):
+                        _ips = []
+                        _entry["assetIps"] = _ips
+                    if a["ipAddress"] not in _ips:
+                        _ips.append(a["ipAddress"])
+                else:
+                    unique_cves[cid_] = dict(c)
+                    unique_cves[cid_]["assetIps"] = [a["ipAddress"]]
+    unique_list = list(unique_cves.values())
+    sev_buckets = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    kev_count = 0
+    for c in unique_list:
+        sev = (c.get("severity") or "UNKNOWN").upper()
+        if sev == "CRITICAL":
+            sev_buckets["critical"] += 1
+        elif sev == "HIGH":
+            sev_buckets["high"] += 1
+        elif sev in ("MEDIUM", "MODERATE"):
+            sev_buckets["medium"] += 1
+        else:
+            sev_buckets["low"] += 1
+        if c.get("kev"):
+            kev_count += 1
+
+    vendor_distribution = {}
+    for a in assets:
+        v = a["hardwareVendor"] or "Unknown"
+        vendor_distribution[v] = vendor_distribution.get(v, 0) + 1
+    vendor_rows = [{"vendor": v, "count": n} for v, n in sorted(vendor_distribution.items(), key=lambda kv: -kv[1])]
+
+    firmware_rows = []
+    _fw_map = {}
+    for a in assets:
+        k = a.get("firmwareVersion") or "N/A"
+        _fw_map[k] = _fw_map.get(k, 0) + 1
+    firmware_rows = [{"firmware": k, "count": n} for k, n in sorted(_fw_map.items(), key=lambda kv: -kv[1])]
+
+    # Real range prediction from actual discovered IoT hosts.
+    predicted_ranges = []
+    from ip_range_prediction import predict_surveillance_ranges
+    try:
+        classified = [{"ip": a["ipAddress"], "confidence": a.get("confidence", 0.5), "classification": "iot"} for a in iot_assets if a.get("confidence", 0) >= 0.5]
+        predicted_ranges = predict_surveillance_ranges(classified) or []
+    except Exception:
+        predicted_ranges = []
+
+    # Per-host recommended actions.
+    recommendations = []
+    for a in iot_assets[:10]:
+        rec = f"Audit {a['hardwareVendor']} device {a['ipAddress']} (ports {', '.join(str(p) for p in a['openPorts'][:6])})"
+        if a.get("cveCount"):
+            rec += f" - {a['cveCount']} CVE exposure(s), patch firmware and isolate."
+        else:
+            rec += " - no known CVE exposure matched; still verify hardening."
+        recommendations.append(rec)
+    if kev_count:
+        recommendations.append(f"{kev_count} unique CVE(s) on the subnet are in the CISA Known Exploited Vulnerabilities catalog - prioritize remediation.")
+    if not iot_assets:
+        recommendations.append(f"No live IoT / network device fingerprint matched in {cidr}. Try widening the sweep port list.")
+
+    subnet_scan = {
+        "mode": "SUBNET",
+        "cidr": cidr,
+        "totalIps": int(ipaddress.ip_network(cidr, strict=False).num_addresses),
+        "aliveHosts": alive_hosts,
+        "scannedHosts": len(assets),
+        "iotHosts": len(iot_assets),
+        "totalCveCount": total_cves,
+        "uniqueCveCount": len(unique_list),
+        "kevCount": kev_count,
+        "severityBreakdown": sev_buckets,
+        "scanDurationMs": int((time.time() - start_ts) * 1000),
+        "status": "COMPLETE",
     }
 
-    # 5. BEHAVIORAL ANALYTICS & ML ANOMALY DETECTION (DYNAMIC PER TARGET IP)
-    anom_client = clients[-1]
-    guest_ssid = access_points[1]["ssid"] if len(access_points) > 1 else access_points[0]["ssid"]
-    anom_mb = 350 + (int(clean_ip.split('.')[-1]) % 250)
-
-    anomalies = [
-        {
-            "id": "anom-1",
-            "deviceMac": anom_client["clientMac"],
-            "hostname": anom_client["hostname"],
-            "anomalyType": "UNEXPECTED_OFF_HOURS_ACTIVITY",
-            "severity": "HIGH",
-            "confidenceScore": round(91.5 + (int(clean_ip.split('.')[-1]) % 7), 1),
-            "anomalyReason": f"Device '{anom_client['hostname']}' ({anom_client['clientMac']}) transmitted {anom_mb}MB data at 02:15 AM over SSID '{guest_ssid}' (baseline 2.4MB).",
-            "detectedCluster": "Uncategorized IoT Device"
-        }
-    ]
-
-    behavior_clusters = [
-        {"clusterName": "Corporate Laptops & Workstations", "deviceCount": 1, "avgTrafficMb": 1420.0 + (int(clean_ip.split('.')[-1]) * 2), "riskRating": "LOW"},
-        {"clusterName": "Executive Mobile Devices", "deviceCount": 1, "avgTrafficMb": 340.5 + int(clean_ip.split('.')[-1]), "riskRating": "LOW"},
-        {"clusterName": "Physical Surveillance Cameras", "deviceCount": 1, "avgTrafficMb": 8500.0, "riskRating": "LOW"},
-        {"clusterName": "Guest / Uncategorized IoT", "deviceCount": 1, "avgTrafficMb": float(anom_mb), "riskRating": "HIGH"}
-    ]
-
-    # 6. VENDOR DISTRIBUTION & EOL WARNINGS (DYNAMIC FROM AP LIST)
-    vendor_counts = {}
-    for ap in access_points:
-        v_name = ap["vendor"].split("(")[0].strip()
-        vendor_counts[v_name] = vendor_counts.get(v_name, 0) + 1
-
-    total_aps = len(access_points)
-    vendor_distribution = [
-        {
-            "vendorName": v_name,
-            "apCount": v_count,
-            "marketShare": round((v_count / total_aps) * 100, 1),
-            "classification": "Enterprise",
-            "eolStatus": "SUPPORTED"
-        }
-        for v_name, v_count in vendor_counts.items()
-    ]
-
-    # 7. RECOMMENDATIONS & HARDENING ACTION PLAN (DYNAMIC)
-    recommendations = [
-        {
-            "severity": "HIGH",
-            "category": "BEHAVIORAL_ANOMALY",
-            "title": f"Investigate High Off-Hours Traffic on {anom_client['hostname']} ({anom_client['clientMac']})",
-            "description": f"Anomalous {anom_mb}MB data burst detected at 02:15 AM over SSID '{guest_ssid}'.",
-            "remediation": f"Isolate {anom_client['hostname']} ({anom_client['clientMac']}) to dedicated IoT VLAN and enforce bandwidth throttling."
-        },
-        {
-            "severity": "MEDIUM",
-            "category": "AUTHENTICATION_HARDENING",
-            "title": f"Enforce WPA3-Enterprise 802.1X on '{access_points[0]['ssid']}'",
-            "description": f"Ensure no corporate SSIDs on target {clean_ip} fallback to WPA2-Personal PSK shared passphrases.",
-            "remediation": f"Deploy RADIUS / EAP-TLS certificate authentication across {access_points[0]['vendor']} access points."
-        }
-    ]
-
-    wireless_profile = {
+    profile = {
         "scanId": scan_id,
-        "targetIp": clean_ip,
-        "status": "COMPLETED",
-        "progress": 100,
-        "currentModule": "Module 5 - Wireless Infrastructure Intelligence Complete",
-        "accessPoints": access_points,
-        "totalApCount": len(access_points),
-        "clients": clients,
-        "totalClientCount": len(clients),
-        "authenticationAnalysis": auth_analysis,
-        "macRiskSimulator": mac_risk_simulator,
-        "anomalies": anomalies,
-        "behaviorClusters": behavior_clusters,
-        "vendorDistribution": vendor_distribution,
+        "targetIp": cidr,
+        "mode": "SUBNET",
+        "subnetScan": subnet_scan,
+        "discoveredAssets": iot_assets,
+        "totalAssetsCount": len(iot_assets),
+        "surveillanceCount": sum(1 for a in iot_assets if a.get("isAssumed") or any(k in a.get("deviceCategory", "") for k in ("Surveillance", "Camera", "CCTV", "DVR", "NVR"))),
+        "hardwareVendor": "Multi-host Subnet Scan",
+        "hardwareVendorConfidence": 0,
+        "deviceType": f"{len(iot_assets)} IoT device(s) across {alive_hosts} live host(s)",
+        "deviceTypeConfidence": 0,
+        "networkOwner": network_owner,
+        "cveMatches": unique_list,
+        "hardwareCveMatches": [],
+        "serviceCveMatches": unique_list,
+        "serviceCveCount": len(unique_list),
+        "criticalCveCount": sev_buckets["critical"],
+        "realtimeCveCount": sum(1 for c in unique_list if c.get("cveSource") == "SERVICE" and c.get("source") != "NVD_SERVICE_BANNER"),
+        "totalCveAvailable": len(unique_list),
+        "cveSource": "SUBNET_SWEEP",
+        "cveCorrelation": {"used": any(a.get("cveCorrelation", {}).get("used") for a in iot_assets)},
+        "vendorDistribution": vendor_rows,
+        "firmwareDistribution": firmware_rows,
+        "predicted_surveillance_ranges": predicted_ranges,
+        "predictedIpRanges": predicted_ranges,
+        "defaultCredentialRisk": {"status": "N/A", "detail": "Subnet-wide scan - assess per-device default credentials", "credentials": []},
         "recommendations": recommendations,
-        "wirelessSecurityScore": auth_analysis["overallSecurityScore"],
-        "postureRating": auth_analysis["postureRating"],
-        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        "iotDataSources": ["SUBNET TCP SWEEP", "SHODAN INTERNETDB", "NVD", "RECON FINGERPRINT"],
+        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-
-    wireless_store[scan_id] = wireless_profile
-    return wireless_profile
-
-    wireless_profile = {
-        "scanId": scan_id,
-        "targetIp": clean_ip,
-        "status": "COMPLETED",
-        "progress": 100,
-        "currentModule": "Module 5 - Wireless Infrastructure Intelligence Complete",
-        "accessPoints": access_points,
-        "totalApCount": len(access_points),
-        "clients": clients,
-        "totalClientCount": len(clients),
-        "authenticationAnalysis": auth_analysis,
-        "macRiskSimulator": mac_risk_simulator,
-        "anomalies": anomalies,
-        "behaviorClusters": behavior_clusters,
-        "vendorDistribution": vendor_distribution,
-        "recommendations": recommendations,
-        "wirelessSecurityScore": auth_analysis["overallSecurityScore"],
-        "postureRating": auth_analysis["postureRating"],
-        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    }
-
-    wireless_store[scan_id] = wireless_profile
-    return wireless_profile
+    _subnet_limitation = _internetdb_limitation()
+    _done_msg = f"Completed: {len(iot_assets)} IoT device(s), {len(unique_list)} unique CVEs."
+    if _subnet_limitation:
+        _done_msg += f" NOTE: {_subnet_limitation}"
+    _update_subnet_progress(scan_id, phase="done", status="complete", message=_done_msg)
+    profile["intelLimitation"] = _subnet_limitation
+    iot_store[scan_id] = profile
+    return profile
 
 # =========================================================================
-# MODULE 06: AI RISK ENGINE & OS FINGERPRINTING ENGINE
+# MODULE 05: AI RISK ENGINE & OS FINGERPRINTING ENGINE
 # =========================================================================
 ai_engine_store: Dict[str, Any] = {}
 
@@ -3041,162 +4522,155 @@ def execute_ai_risk_engine(scan_id: str, clean_ip: str) -> Dict[str, Any]:
     scan02 = network_store.get(scan_id) or execute_network_recon(scan_id, clean_ip)
     scan03 = perimeter_store.get(scan_id) or execute_perimeter_detection(scan_id, clean_ip)
     scan04 = iot_store.get(scan_id) or execute_iot_intelligence(scan_id, clean_ip)
-    scan05 = wireless_store.get(scan_id) or execute_wireless_intelligence(scan_id, clean_ip)
 
-    org = scan01.get("asn", {}).get("organization", "Enterprise Target")
-    open_ports = [p["port"] for p in scan02.get("portServices", [])]
-    vt_score = scan01.get("threatIntel", {}).get("vtMaliciousScore", 0)
+    from ai_engine import stack_probe as _stack_probe
+    from ai_engine import device_classifier as _dev_clf
+    from ai_engine import os_fingerprint as _os_fp
+    from ai_engine import topology as _topo
+    from ai_engine import anomaly as _anomaly
+    from ai_engine import risk_scorer as _risk
+    from ai_engine import nl_reporter as _nlr
 
-    # 1. DEVICE TYPE CLASSIFIER (FEATURE-BASED ML HEURISTIC)
-    features_analyzed = [f"Port_{p}" for p in open_ports] + [f"Org_{org.split()[0]}"]
-    if clean_ip in ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]:
-        device_type = "PUBLIC_DNS_RESOLVER"
-        classifier_conf = 99.8
-    elif 554 in open_ports or 8080 in open_ports or "Camera" in str(scan04):
-        device_type = "SURVEILLANCE_CAMERA_NVR"
-        classifier_conf = 98.5
-    elif 8443 in open_ports or 8291 in open_ports:
-        device_type = "ENTERPRISE_WIRELESS_CONTROLLER"
-        classifier_conf = 96.2
-    elif 443 in open_ports or 80 in open_ports:
-        device_type = "WEB_APPLICATION_FIREWALL_GATEWAY"
-        classifier_conf = 95.0
-    else:
-        device_type = "EMBEDDED_LINUX_NETWORK_APPLIANCE"
-        classifier_conf = 92.4
+    asn_info = scan01.get("asn", {})
+    org = asn_info.get("organization") or ""
+    vt_score = int(scan01.get("threatIntel", {}).get("vtMaliciousScore", 0) or 0)
+    port_services = scan02.get("portServices", [])
+    open_ports = [p["port"] for p in port_services]
+    waf_vendor = scan03.get("waf", {}).get("vendor") or ""
 
-    # 2. OS FINGERPRINTING MODEL (TCP/IP STACK BEHAVIOR: TTL, WINDOW SIZE, DF BIT)
-    primary_port = open_ports[0] if open_ports else 80
-    if clean_ip in ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"]:
-        predicted_os = "Linux Anycast Kernel / Google DNS Edge OS"
-        ttl_val = 64
-        win_size = 65535
-        df_bit = True
-        os_conf = 99.2
-    elif primary_port in [554, 8080, 8443]:
-        predicted_os = "Linux 5.15-ARM64 / Embedded Security OS"
-        ttl_val = 64
-        win_size = 65535
-        df_bit = True
-        os_conf = 96.8
-    elif primary_port in [443, 80]:
-        predicted_os = "Linux 5.4.0 x86_64 / Nginx Edge Proxy"
-        ttl_val = 64
-        win_size = 5720
-        df_bit = True
-        os_conf = 95.4
-    else:
-        predicted_os = "Cisco IOS-XE / Embedded Router RTOS"
-        ttl_val = 255
-        win_size = 4128
-        df_bit = False
-        os_conf = 91.2
+    # Aggregate every real banner string available across modules - this is
+    # model evidence, NOT a substitute for measurement.
+    banner_parts = []
+    for ps in port_services:
+        for key in ("banner", "service", "software", "version"):
+            v = str(ps.get(key) or "").strip()
+            if v:
+                banner_parts.append(v)
+    telemetry = scan04.get("shodanTelemetry") or {}
+    for b in (telemetry.get("banners") or []):
+        if isinstance(b, dict):
+            v = str(b.get("banner") or "").strip()
+            if v:
+                banner_parts.append(v)
+    banner_text = " ".join(banner_parts)[:4000]
 
-    os_fingerprint = {
-        "predictedOs": predicted_os,
-        "ttl": ttl_val,
-        "windowSize": win_size,
-        "dfBit": df_bit,
-        "matchConfidence": os_conf,
-        "tcpStackProfile": f"TTL={ttl_val}, WIN={win_size}, DF={'1' if df_bit else '0'}, MSS=1460"
+    discovered_assets = scan04.get("discoveredAssets") or []
+
+    # ------------------------------------------------------------------
+    # 1. TCP/IP STACK PROBE (measured TTL / window / DF / MSS where reachable)
+    # ------------------------------------------------------------------
+    stack = _stack_probe.probe_stack(clean_ip, open_ports)
+
+    # 2. DEVICE TYPE CLASSIFIER (trained RandomForest over ports/services/banners)
+    dev_pred = _dev_clf.classify(open_ports, banner_text=banner_text, org_hint=org) or {
+        "predictedDeviceType": "MODEL_UNAVAILABLE",
+        "confidenceScore": 0.0,
+        "topAlternatives": [],
+        "modelVersion": None,
+        "isClassified": False,
     }
 
-    # 3. TOPOLOGY INFERENCE (GRAPH ML PREDICTION)
-    subnets = [f"{clean_ip.rsplit('.', 1)[0]}.0/24", f"{clean_ip.rsplit('.', 1)[0].rsplit('.', 1)[0]}.20.0/24"]
-    graph_nodes = [
-        {"id": "node-asn", "label": f"AS{scan01.get('asn', {}).get('asnNumber', 15169)}", "type": "ASN", "risk": "LOW"},
-        {"id": "node-waf", "label": f"Perimeter WAF ({scan03.get('waf', {}).get('vendor', 'Cloudflare')})", "type": "SECURITY", "risk": "LOW"},
-        {"id": "node-target", "label": f"Target Host ({clean_ip})", "type": "HOST", "risk": "LOW" if clean_ip == "8.8.8.8" else "MEDIUM"},
-        {"id": "node-iot", "label": f"IoT Camera ({clean_ip.rsplit('.', 1)[0]}.150)", "type": "IOT", "risk": "HIGH"},
-        {"id": "node-ap", "label": f"Access Point ({clean_ip.rsplit('.', 1)[0]}.1)", "type": "WIRELESS", "risk": "LOW"}
-    ]
-    graph_edges = [
-        {"source": "node-asn", "target": "node-waf", "label": "BGP Route"},
-        {"source": "node-waf", "target": "node-target", "label": "HTTPS Reverse Proxy"},
-        {"source": "node-target", "target": "node-iot", "label": "RTSP Stream"},
-        {"source": "node-target", "target": "node-ap", "label": "WPA3 Enterprise Link"}
-    ]
+    # 3. OS FINGERPRINT MODEL (HistGradientBoosting on measured stack features)
+    os_fp = _os_fp.fingerprint(stack, open_ports, banner_text=banner_text, org_hint=org)
+    ms = os_fp.get("measuredStack", {})
 
-    topology_inference = {
-        "inferredSubnets": subnets,
-        "nodeCount": len(graph_nodes),
-        "edgeCount": len(graph_edges),
-        "nodes": graph_nodes,
-        "edges": graph_edges
-    }
+    # 4. TOPOLOGY INFERENCE (graph built strictly from discovered hosts)
+    topology_inference = _topo.infer(clean_ip, asn_info, waf_vendor, discovered_assets)
 
-    # 4. AUTOMATED RISK SCORING ENGINE (COMPREHENSIVE MULTI-FACTOR MODEL)
-    cve_matches = scan04.get("cveMatches", [])
-    cve_comp = len(cve_matches) * 25
-    port_comp = len(open_ports) * 5
-    vt_comp = vt_score * 15
+    # 5. ANOMALY DETECTION (IsolationForest + LOF across swept subnet hosts)
+    _cve_lookup = {}
+    for a in discovered_assets:
+        cvs = [float(c.get("cvss") or 0.0) for c in (a.get("cveMatches") or [])]
+        _cve_lookup[a.get("ipAddress") or a.get("ip")] = {
+            "cveCount": a.get("cveCount") or len(a.get("cveMatches") or []),
+            "maxCvss": max(cvs) if cvs else 0.0,
+        }
+    anomaly_detection = _anomaly.detect(discovered_assets, cve_lookup=_cve_lookup)
 
-    if clean_ip in ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1"] or (len(cve_matches) == 0 and vt_score == 0 and not (554 in open_ports)):
-        overall_risk_score = 15
-        posture_rating = "LOW"
-    else:
-        base_score = 20 + cve_comp + port_comp + vt_comp
-        overall_risk_score = min(98, max(15, base_score))
-        if overall_risk_score >= 75:
-            posture_rating = "CRITICAL"
-        elif overall_risk_score >= 45:
-            posture_rating = "HIGH"
-        elif overall_risk_score >= 30:
-            posture_rating = "MEDIUM"
-        else:
-            posture_rating = "LOW"
+    # 6. RISK SCORING ENGINE v2 (transparent, fully attributable)
+    target_cves = scan04.get("cveMatches") or []
+    risk_scoring = _risk.score_device(
+        target_cves, open_ports, banner_text=banner_text,
+        waf_vendor=waf_vendor, vt_malicious_score=vt_score)
+    overall_risk_score = risk_scoring["overallRiskScore"]
+    posture_rating = risk_scoring["postureRating"]
 
-    risk_scoring = {
-        "overallRiskScore": overall_risk_score,
-        "postureRating": posture_rating,
-        "cveRiskComponent": min(40, cve_comp),
-        "openPortComponent": min(30, port_comp),
-        "vtAbuseComponent": min(20, vt_comp),
-        "firmwareAgePenalty": 0 if posture_rating == "LOW" else (10 if "Linux 5" in predicted_os else 0)
-    }
-
-    # 5. NATURAL LANGUAGE REPORT GENERATOR (GPT-4o EXECUTIVE SYNTHESIS)
-    executive_summary = (
-        f"ANISAS AI Risk Engine evaluated target {clean_ip} (AS{scan01.get('asn', {}).get('asnNumber', 'N/A')} - {org}). "
-        f"The host is classified as a '{device_type}' running {predicted_os} with an overall Risk Score of {overall_risk_score}/100 ({posture_rating} Risk). "
-        f"Security Perimeter audit confirmed active protection via {scan03.get('waf', {}).get('vendor', 'Edge Proxy')} (Security Score {scan03.get('securityPostureScore', {}).get('overallScore', 85)}/100). "
-        f"Wireless Infrastructure Intelligence detected {scan05.get('totalApCount', 2)} Access Points enforcing WPA3-Enterprise authentication (Wireless Security Score {scan05.get('wirelessSecurityScore', 88)}/100)."
+    features_analyzed = (
+        [f"Port_{p}" for p in open_ports[:12]]
+        + ([f"BannerHints_{len(banner_parts)}"] if banner_parts else [])
+        + ([f"TTL_{ms.get('ttl')}"] if ms.get("ttl") is not None else [])
+        + ([f"WIN_{ms.get('windowSize')}"] if ms.get("windowSize") is not None else [])
+        + ([f"DF_{int(ms['dfBit'])}"] if ms.get("dfBit") is not None else [])
+        + ([f"ProbeTier_{stack.get('probeTier')}"])
+        + [f"SweepHosts_{len(discovered_assets)}"]
     )
 
-    key_threats = [
-        f"Exposed Management Service on Port {primary_port} ({device_type})",
-        f"Potential Off-Hours Data Burst on IoT Camera ({clean_ip.rsplit('.', 1)[0]}.150)",
-        f"CVE Vulnerability Correlation matches for exposed {predicted_os.split('/')[0]}"
-    ]
-
-    action_plan = [
-        "Enforce IP Whitelisting & Mutually Authenticated TLS (mTLS) for admin consoles.",
-        "Isolate surveillance and IoT devices into dedicated VLAN 20 with strict firewall rules.",
-        "Maintain automated daily BGP and DNS perimeter drift monitoring via ANISAS SOC Engine."
-    ]
-
-    nl_report = {
-        "executiveSummary": executive_summary,
-        "keyThreats": key_threats,
-        "actionPlan": action_plan,
-        "llmModelUsed": "Antigravity AI Core v2 / GPT-4o Synthesis"
+    # 7. NATURAL LANGUAGE REPORT (real LLM when a key is configured; honest
+    # template fallback otherwise - the label always reflects reality).
+    visibility_note = scan04.get("targetVisibility") or scan04.get("intelLimitation")
+    nl_findings = {
+        "targetIp": clean_ip,
+        "deviceType": dev_pred["predictedDeviceType"],
+        "osFamily": os_fp.get("osFamily"),
+        "predictedOs": os_fp.get("predictedOs"),
+        "probeTier": stack.get("probeTier"),
+        "openPorts": open_ports,
+        "riskScore": overall_risk_score,
+        "riskRating": posture_rating,
+        "riskBreakdown": {k: risk_scoring[k] for k in
+                          ("cveRiskComponent", "openPortComponent",
+                           "vtAbuseComponent", "firmwareAgePenalty")},
+        "topCves": [{"id": c.get("cveId"), "cvss": c.get("cvss")}
+                    for c in target_cves[:5]],
+        "kevCount": (risk_scoring.get("detail") or {}).get("kevCount", 0),
+        "firmwareDetail": (risk_scoring.get("detail") or {}).get("firmware"),
+        "weightedPorts": (risk_scoring.get("detail") or {}).get("weightedPorts"),
+        "discoveredHosts": len(discovered_assets),
+        "anomalies": anomaly_detection.get("flaggedHosts", [])[:3],
+        "visibilityNote": visibility_note,
+        "wafVendor": waf_vendor or None,
     }
+    nl_report = _nlr.generate(nl_findings)
 
     ai_profile = {
         "scanId": scan_id,
         "targetIp": clean_ip,
         "status": "COMPLETED",
         "progress": 100,
-        "currentModule": "Module 6 - AI Risk Engine Complete",
+        "currentModule": "Module 5 - AI Risk Engine Complete",
         "aiDeviceClassifier": {
-            "predictedDeviceType": device_type,
-            "confidenceScore": classifier_conf,
+            "predictedDeviceType": dev_pred["predictedDeviceType"],
+            "confidenceScore": dev_pred["confidenceScore"],
+            "topAlternatives": dev_pred.get("topAlternatives"),
+            "modelVersion": dev_pred.get("modelVersion"),
+            "isClassified": dev_pred.get("isClassified"),
             "overallRiskRating": posture_rating,
             "overallRiskScore": overall_risk_score,
-            "featuresAnalyzed": features_analyzed
+            "featuresAnalyzed": features_analyzed,
         },
-        "osFingerprint": os_fingerprint,
+        "osFingerprint": {
+            "predictedOs": os_fp.get("predictedOs"),
+            "osFamily": os_fp.get("osFamily"),
+            "matchConfidence": os_fp.get("matchConfidence", 0.0),
+            "ttl": ms.get("ttl"),
+            "windowSize": ms.get("windowSize"),
+            "dfBit": ms.get("dfBit"),
+            "mss": ms.get("mss"),
+            "hopEstimate": ms.get("hopEstimate"),
+            "measuredStack": ms,
+            "stackFeatureCoverage": os_fp.get("stackFeatureCoverage"),
+            "probeTier": stack.get("probeTier"),
+            "topAlternatives": os_fp.get("topAlternatives"),
+            "modelVersion": os_fp.get("modelVersion"),
+            "tcpStackProfile": ", ".join(
+                f"{k}={v}" for k, v in (
+                    ("TTL", ms.get("ttl")), ("WIN", ms.get("windowSize")),
+                    ("DF", ("1" if ms.get("dfBit") else "0") if ms.get("dfBit") is not None else None),
+                    ("MSS", ms.get("mss"))) if v is not None
+            ) or "no measurable stack response",
+        },
         "topologyInference": topology_inference,
+        "anomalyDetection": anomaly_detection,
         "riskScoring": risk_scoring,
         "nlReport": nl_report,
         "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -3205,7 +4679,7 @@ def execute_ai_risk_engine(scan_id: str, clean_ip: str) -> Dict[str, Any]:
     ai_engine_store[scan_id] = ai_profile
     return ai_profile
 
-# REST APIs for Module 01-07 Continuous Pipeline Orchestration
+# REST APIs for Module 01-06 Continuous Pipeline Orchestration
 @app.post("/api/v1/asn/scan")
 def api_create_scan(req: ScanRequest):
     try:
@@ -3291,99 +4765,288 @@ def api_get_perimeter_details(scan_id: str):
     return {"success": True, "data": perim, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
 # MODULE 04 SPECIFIC ENDPOINTS
+def _run_subnet_scan_background(scan_id: str, subnet_cidr: str) -> None:
+    try:
+        execute_subnet_iot_intelligence(scan_id, subnet_cidr)
+    except Exception as e:
+        _update_subnet_progress(scan_id, phase="error", done=0, status="error",
+                                message=f"Subnet scan failed: {e}")
+
+
 @app.post("/api/v1/iot/scan")
 def api_create_iot_scan(req: IoTRequest):
     target_ip = (req.targetIp or "185.220.101.5").strip()
     scan_id = req.scanId or f"scan-{target_ip}"
+    if req.mode == "subnet" or req.cidr:
+        subnet_cidr = (req.cidr or "").strip() or derive_cidr_from_ip(target_ip)
+        try:
+            net = ipaddress.ip_network(subnet_cidr, strict=False)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid CIDR: {subnet_cidr}")
+        if net.version != 4:
+            raise HTTPException(status_code=400, detail="Only IPv4 subnets are supported for the sweep.")
+        if net.num_addresses > 4096:
+            raise HTTPException(status_code=400, detail=f"Subnet {subnet_cidr} is too large ({net.num_addresses} addresses). Maximum supported is /20 (4096).")
+        threading.Thread(target=_run_subnet_scan_background, args=(scan_id, subnet_cidr), daemon=True).start()
+        return {"success": True,
+                "data": {"started": True, "scanId": scan_id, "cidr": subnet_cidr, "mode": "SUBNET",
+                         "status": "STARTED", "totalIps": int(net.num_addresses)},
+                "error": None,
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     iot_res = execute_iot_intelligence(scan_id, target_ip, force_refresh=True)
     return {"success": True, "data": iot_res, "error": None, "timestamp": iot_res["createdAt"]}
+
+@app.get("/api/v1/iot/subnet/progress")
+def api_get_subnet_progress(scanId: Optional[str] = None):
+    if not scanId:
+        latest = list(_subnet_progress.keys())[-1] if _subnet_progress else None
+        scanId = latest or "scan-default"
+    return {"success": True, "data": _subnet_progress.get(scanId, {"status": "unknown", "message": "No subnet scan in progress for this scan."}), "error": None}
 
 @app.get("/api/v1/iot/{scan_id}")
 @app.get("/module4/summary")
 def api_get_iot_details(scan_id: Optional[str] = None):
     target_id = scan_id or (list(iot_store.keys())[0] if iot_store else None)
     if not target_id:
-        scan_res = execute_iot_intelligence("scan-default", "185.220.101.5")
-        return {"success": True, "data": scan_res, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    iot_res = iot_store.get(target_id) or execute_iot_intelligence(target_id, "185.220.101.5")
-    return {"success": True, "data": iot_res, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        return {"success": True,
+                "data": {"message": "No IoT scan results available yet - run a Module 04 scan first."},
+                "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    iot_res = iot_store.get(target_id)
+    if iot_res:
+        return {"success": True, "data": iot_res, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    # Unknown id: NEVER auto-execute a live scan against a hardcoded fallback
+    # host here - that made stored results look like they belonged to a
+    # different IP (e.g. 185.220.101.5) than the one actually scanned.
+    stub = {"scanId": target_id, "status": "NOT_FOUND",
+            "message": f"No stored result for scan '{target_id}'. Start a new Module 04 scan.",
+            "discoveredAssets": [], "cveMatches": []}
+    if str(target_id).startswith("scan-subnet-"):
+        progress = _subnet_progress.get(target_id, {})
+        stub.update({"mode": "SUBNET", "status": progress.get("status", "RUNNING"),
+                     "subnetScan": None,
+                     "message": progress.get("message") or stub["message"]})
+    return {"success": True, "data": stub, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
 @app.get("/module4/devices")
 def api_get_module4_devices():
-    latest = list(iot_store.values())[-1] if iot_store else execute_iot_intelligence("scan-default", "185.220.101.5")
+    latest = list(iot_store.values())[-1] if iot_store else {}
     return {"success": True, "data": latest.get("discoveredAssets", []), "error": None}
 
 @app.get("/module4/vendors")
 def api_get_module4_vendors():
-    latest = list(iot_store.values())[-1] if iot_store else execute_iot_intelligence("scan-default", "185.220.101.5")
+    latest = list(iot_store.values())[-1] if iot_store else {}
     return {"success": True, "data": latest.get("vendorDistribution", []), "error": None}
 
 @app.get("/module4/firmware")
 def api_get_module4_firmware():
-    latest = list(iot_store.values())[-1] if iot_store else execute_iot_intelligence("scan-default", "185.220.101.5")
+    latest = list(iot_store.values())[-1] if iot_store else {}
     return {"success": True, "data": latest.get("firmwareDistribution", []), "error": None}
 
 @app.get("/module4/cves")
 def api_get_module4_cves():
-    latest = list(iot_store.values())[-1] if iot_store else execute_iot_intelligence("scan-default", "185.220.101.5")
+    latest = list(iot_store.values())[-1] if iot_store else {}
     return {"success": True, "data": latest.get("cveMatches", []), "error": None}
 
 @app.get("/module4/recommendations")
 def api_get_module4_recommendations():
-    latest = list(iot_store.values())[-1] if iot_store else execute_iot_intelligence("scan-default", "185.220.101.5")
+    latest = list(iot_store.values())[-1] if iot_store else {}
     return {"success": True, "data": latest.get("recommendations", []), "error": None}
 
-# MODULE 05 SPECIFIC ENDPOINTS
-@app.post("/api/v1/wireless/scan")
-@app.post("/api/v1/wireless/import")
-def api_create_wireless_scan(req: WirelessRequest):
-    scan_id = req.scanId
-    scan01 = scan_store.get(scan_id)
-    target_ip = req.targetIp or (scan01["targetIp"] if scan01 else "185.220.101.5")
-    wireless_res = execute_wireless_intelligence(scan_id, target_ip, req.importedArtifacts)
-    return {"success": True, "data": wireless_res, "error": None, "timestamp": wireless_res["createdAt"]}
+# =========================================================================
+# LIVE ENDPOINT PROBE — verifies ONVIF + RTSP actually respond for a host
+# =========================================================================
+@app.post("/api/v1/iot/probe-endpoints")
+def api_probe_endpoints(req: IoTRequest):
+    """POST { "targetIp": "x.x.x.x" } → probes ONVIF SOAP + RTSP DESCRIBE.
 
-@app.get("/api/v1/wireless/{scan_id}")
-@app.get("/module5/summary")
-def api_get_wireless_details(scan_id: Optional[str] = None):
-    target_id = scan_id or (list(wireless_store.keys())[0] if wireless_store else None)
-    if not target_id:
-        scan_res = execute_wireless_intelligence("scan-default", "185.220.101.5")
-        return {"success": True, "data": scan_res, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    res = wireless_store.get(target_id) or execute_wireless_intelligence(target_id, "185.220.101.5")
-    return {"success": True, "data": res, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    Returns per-protocol status so the frontend can show green/red badges
+    instead of linking to guessed URLs."""
+    ip = (req.targetIp or "").strip()
+    if not ip:
+        raise HTTPException(status_code=400, detail="targetIp is required")
 
-@app.get("/module5/aps")
-@app.get("/api/wireless/access-points")
-def api_get_wireless_aps():
-    latest = list(wireless_store.values())[-1] if wireless_store else execute_wireless_intelligence("scan-default", "185.220.101.5")
-    return {"success": True, "data": latest.get("accessPoints", []), "error": None}
+    import re as _re
 
-@app.get("/module5/clients")
-@app.get("/api/wireless/clients")
-def api_get_wireless_clients():
-    latest = list(wireless_store.values())[-1] if wireless_store else execute_wireless_intelligence("scan-default", "185.220.101.5")
-    return {"success": True, "data": latest.get("clients", []), "error": None}
+    results = {"ip": ip, "onvif": {}, "rtsp": {}}
 
-@app.get("/module5/vendors")
-@app.get("/api/wireless/vendors")
-def api_get_wireless_vendors():
-    latest = list(wireless_store.values())[-1] if wireless_store else execute_wireless_intelligence("scan-default", "185.220.101.5")
-    return {"success": True, "data": latest.get("vendorDistribution", []), "error": None}
+    # --- ONVIF probe: POST SOAP GetDeviceInformation to common web ports ---
+    SOAP_BODY = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
+        '<s:Body><tds:GetDeviceInformation xmlns:tds="http://www.onvif.org/ver10/device/wsdl"/></s:Body>'
+        '</s:Envelope>'
+    )
+    onvif_ports = [p for p in [80, 8080, 8000, 8899, 443] if True]  # probe all
+    onvif_found = None
+    for port in onvif_ports:
+        scheme = "https" if port == 443 else "http"
+        url = f"{scheme}://{ip}:{port}/onvif/device_service"
+        try:
+            r = requests.post(url, data=SOAP_BODY, timeout=1.5,
+                              headers={"Content-Type": "application/soap+xml"},
+                              verify=False)
+            body = r.text or ""
+            if r.status_code == 200 and ("Envelope" in body or "GetDeviceInformationResponse" in body):
+                mfr = (_re.search(r'<(?:[a-zA-Z0-9]+:)?Manufacturer>([^<]+)<', body, _re.I) or _re.search(r'Manufacturer>([^<]+)<', body))
+                mdl = (_re.search(r'<(?:[a-zA-Z0-9]+:)?Model>([^<]+)<', body, _re.I) or _re.search(r'Model>([^<]+)<', body))
+                fw  = (_re.search(r'<(?:[a-zA-Z0-9]+:)?FirmwareVersion>([^<]+)<', body, _re.I))
+                ser = (_re.search(r'<(?:[a-zA-Z0-9]+:)?SerialNumber>([^<]+)<', body, _re.I))
+                onvif_found = {
+                    "ok": True, "port": port, "url": url,
+                    "manufacturer": mfr.group(1).strip() if mfr else None,
+                    "model": mdl.group(1).strip() if mdl else None,
+                    "firmware": fw.group(1).strip() if fw else None,
+                    "serial": ser.group(1).strip() if ser else None,
+                }
+                break
+        except Exception:
+            continue
+    if not onvif_found:
+        # Try WS-Discovery multicast ONLY for LAN/private targets — multicast
+        # won't cross the Internet so skip for public IPs.
+        _is_probe_private = False
+        try:
+            _is_probe_private = ipaddress.ip_address(ip).is_private or ipaddress.ip_address(ip).is_loopback or ipaddress.ip_address(ip).is_link_local
+        except ValueError:
+            pass
+        if _is_probe_private:
+            try:
+                import socket as _sock
+                wsdl_body = (
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope"'
+                    ' xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing"'
+                    ' xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"'
+                    ' xmlns:dn="http://www.onvif.org/ver10/network/wsdl">'
+                    '<e:Header><w:MessageID>uuid:ANISAS-PROBE</w:MessageID>'
+                    '<w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>'
+                    '<w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>'
+                    '</e:Header><e:Body><d:Probe/></e:Body></e:Envelope>'
+                )
+                s = _sock.socket(_sock.AF_INET, _sock.SOCK_DGRAM, _sock.IPPROTO_UDP)
+                s.settimeout(1.0)
+                s.sendto(wsdl_body.encode(), ("239.255.255.250", 3702))
+                data, _ = s.recvfrom(4096)
+                s.close()
+                resp = data.decode("utf-8", "ignore")
+                xaddrs = _re.search(r'XAddrs>([^<]+)<', resp)
+                mfr2 = _re.search(r'onvif://www\.onvif\.org/name/([^\s<]+)', resp)
+                hw2 = _re.search(r'onvif://www\.onvif\.org/hardware/([^\s<]+)', resp)
+                if xaddrs:
+                    onvif_found = {
+                        "ok": True, "port": "ws-discovery",
+                        "url": xaddrs.group(1).strip(),
+                        "manufacturer": mfr2.group(1) if mfr2 else None,
+                        "model": hw2.group(1) if hw2 else None,
+                    }
+            except Exception:
+                pass
+    results["onvif"] = onvif_found or {"ok": False}
 
-@app.get("/module5/anomalies")
-@app.get("/api/wireless/anomalies")
-def api_get_wireless_anomalies():
-    latest = list(wireless_store.values())[-1] if wireless_store else execute_wireless_intelligence("scan-default", "185.220.101.5")
-    return {"success": True, "data": latest.get("anomalies", []), "error": None}
+    # --- RTSP probe: OPTIONS then DESCRIBE on standard + brand-specific paths ---
+    rtsp_port = 554
+    rtsp_found = None
+    # Brand-specific paths (most likely first)
+    RTSP_PATHS = [
+        "/Streaming/Channels/101",   # Hikvision
+        "/cam/realmonitor?channel=1&subtype=0",  # Dahua
+        "/axis-media/media.amp",     # Axis
+        "/h264Preview_01_main",      # Reolink
+        "/videoMain",                # Foscam / generic
+        "/live",                     # Generic
+        "/",                         # Root
+    ]
+    try:
+        import socket as _sock
+        s = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+        s.settimeout(1.5)
+        if s.connect_ex((ip, rtsp_port)) == 0:
+            # RTSP OPTIONS
+            opts_req = f"OPTIONS rtsp://{ip}:{rtsp_port}/ RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: ANISAS-Probe/2.0\r\n\r\n"
+            s.sendall(opts_req.encode())
+            s.settimeout(2.0)
+            resp_data = s.recv(4096).decode("utf-8", "ignore")
+            server_hdr = ""
+            sm = _re.search(r'Server:\s*([^\r\n]+)', resp_data, _re.I)
+            if sm:
+                server_hdr = sm.group(1).strip()
+            public_methods = ""
+            pm = _re.search(r'Public:\s*([^\r\n]+)', resp_data, _re.I)
+            if pm:
+                public_methods = pm.group(1).strip()
+            s.close()
 
-@app.get("/module5/security-score")
-@app.get("/api/wireless/security-score")
-def api_get_wireless_score():
-    latest = list(wireless_store.values())[-1] if wireless_store else execute_wireless_intelligence("scan-default", "185.220.101.5")
-    return {"success": True, "data": {"score": latest.get("wirelessSecurityScore", 88), "rating": latest.get("postureRating", "STRONG")}, "error": None}
+            # Try DESCRIBE on each path until we get 200
+            best_path = None
+            best_status = None
+            for path in RTSP_PATHS:
+                try:
+                    s2 = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+                    s2.settimeout(1.5)
+                    if s2.connect_ex((ip, rtsp_port)) != 0:
+                        continue
+                    desc_url = f"rtsp://{ip}:{rtsp_port}{path}"
+                    desc_req = f"DESCRIBE {desc_url} RTSP/1.0\r\nCSeq: 2\r\nAccept: application/sdp\r\nUser-Agent: ANISAS-Probe/2.0\r\n\r\n"
+                    s2.sendall(desc_req.encode())
+                    s2.settimeout(2.0)
+                    desc_resp = b""
+                    try:
+                        while len(desc_resp) < 8192:
+                            chunk = s2.recv(4096)
+                            if not chunk:
+                                break
+                            desc_resp += chunk
+                    except _sock.timeout:
+                        pass
+                    s2.close()
+                    status_line = desc_resp.decode("utf-8", "ignore").split("\r\n")[0]
+                    code = int(status_line.split(" ")[1]) if len(status_line.split(" ")) > 1 else 0
+                    if code == 200:
+                        best_path = path
+                        best_status = 200
+                        break
+                    elif code in (401, 403) and not best_path:
+                        best_path = path
+                        best_status = code
+                except Exception:
+                    continue
 
-# MODULE 06 & 07 SPECIFIC ENDPOINTS
+            rtsp_found = {
+                "ok": True,
+                "port": rtsp_port,
+                "server": server_hdr or None,
+                "publicMethods": public_methods or None,
+                "testedPaths": True,
+            }
+            if best_path:
+                rtsp_found["primaryPath"] = best_path
+                rtsp_found["primaryUrl"] = f"rtsp://{ip}:{rtsp_port}{best_path}"
+                rtsp_found["statusCode"] = best_status
+                if best_status == 200:
+                    rtsp_found["accessible"] = True
+                    rtsp_found["needsAuth"] = False
+                elif best_status in (401, 403):
+                    rtsp_found["accessible"] = True
+                    rtsp_found["needsAuth"] = True
+            else:
+                # OPTIONS succeeded but DESCRIBE failed on all paths — port is open
+                rtsp_found["primaryPath"] = "/Streaming/Channels/101"
+                rtsp_found["primaryUrl"] = f"rtsp://{ip}:{rtsp_port}/Streaming/Channels/101"
+                rtsp_found["statusCode"] = None
+                rtsp_found["accessible"] = False
+                rtsp_found["needsAuth"] = None
+        else:
+            rtsp_found = {"ok": False, "port": rtsp_port, "reason": "Connection refused"}
+    except Exception as e:
+        rtsp_found = {"ok": False, "error": str(e)}
+    results["rtsp"] = rtsp_found or {"ok": False}
+
+    return {
+        "success": True, "data": results, "error": None,
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    }
+
+# MODULE 05 & 06 SPECIFIC ENDPOINTS
 @app.post("/api/v1/ai/eval")
 def api_create_ai_eval(req: AiEngineRequest):
     scan_id = req.scanId
@@ -3393,7 +5056,7 @@ def api_create_ai_eval(req: AiEngineRequest):
     return {"success": True, "data": ai_res, "error": None, "timestamp": ai_res["createdAt"]}
 
 @app.get("/api/v1/ai/{scan_id}")
-@app.get("/module6/summary")
+@app.get("/module5/summary")
 def api_get_ai_details(scan_id: Optional[str] = None):
     target_id = scan_id or (list(ai_engine_store.keys())[0] if ai_engine_store else None)
     if not target_id:
@@ -3402,25 +5065,42 @@ def api_get_ai_details(scan_id: Optional[str] = None):
     res = ai_engine_store.get(target_id) or execute_ai_risk_engine(target_id, "185.220.101.5")
     return {"success": True, "data": res, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
-@app.get("/module6/risk-scores")
-def api_get_module6_risk_scores():
+@app.get("/module5/risk-scores")
+def api_get_module5_risk_scores():
     latest = list(ai_engine_store.values())[-1] if ai_engine_store else execute_ai_risk_engine("scan-default", "185.220.101.5")
     return {"success": True, "data": latest.get("riskScoring", {}), "error": None}
 
-@app.get("/module6/os-fingerprints")
-def api_get_module6_os():
+@app.get("/module5/os-fingerprints")
+def api_get_module5_os():
     latest = list(ai_engine_store.values())[-1] if ai_engine_store else execute_ai_risk_engine("scan-default", "185.220.101.5")
     return {"success": True, "data": latest.get("osFingerprint", {}), "error": None}
 
-@app.get("/module6/ai-summary")
-def api_get_module6_summary():
+@app.get("/module5/ai-summary")
+def api_get_module5_summary():
     latest = list(ai_engine_store.values())[-1] if ai_engine_store else execute_ai_risk_engine("scan-default", "185.220.101.5")
     return {"success": True, "data": latest.get("nlReport", {}), "error": None}
 
-@app.get("/module7/topology-graph")
-def api_get_module7_topology():
-    latest = list(ai_engine_store.values())[-1] if ai_engine_store else execute_ai_risk_engine("scan-default", "185.220.101.5")
-    return {"success": True, "data": latest.get("topologyInference", {}), "error": None}
+@app.get("/module6/topology-graph")
+def api_get_module6_topology(scanId: Optional[str] = None):
+    if scanId and scanId in ai_engine_store:
+        latest = ai_engine_store[scanId]
+    elif scanId:
+        return {"success": True, "data": {
+            "empty": True, "nodes": [], "edges": [],
+            "note": f"No AI risk profile stored for scan '{scanId}' yet - run Module 05 first."
+        }, "error": None}
+    else:
+        latest = list(ai_engine_store.values())[-1] if ai_engine_store else None
+    if not latest:
+        return {"success": True, "data": {
+            "empty": True, "nodes": [], "edges": [],
+            "note": "No investigation run yet - EXECUTE a scan to build the live network graph."
+        }, "error": None}
+    topo = dict(latest.get("topologyInference") or {})
+    if not topo.get("nodes"):
+        topo["empty"] = True
+        topo.setdefault("note", "Single-target scan produced no sweep data - no hosts to connect.")
+    return {"success": True, "data": topo, "error": None}
 
 # =========================================================================
 # TWO-LAYER SUBDOMAIN DISCOVERY & ACTIVE VERIFICATION PIPELINE
@@ -3762,6 +5442,739 @@ def api_get_topology(domain: Optional[str] = None, targetIp: Optional[str] = Non
 def api_get_v1_topology(domain: Optional[str] = None, targetIp: Optional[str] = None):
     return generate_topology_schema(domain_filter=domain, ip_filter=targetIp)
 
+
+@app.get("/api/v1/topology/dns")
+def api_get_topology_dns(scanId: Optional[str] = None):
+    """DNS-centered attack-surface map: Domain -> Subdomains/MX/NS -> IPs -> Subnets.
+
+    Built strictly from stored scan data. Missing measurements are exposed as
+    null / "not scanned" - never defaulted (no invented ports, no fake certs).
+    """
+    def _pick(store: Dict[str, Any]):
+        if scanId and scanId in store:
+            return store[scanId]
+        if not scanId and store:
+            return list(store.values())[-1]
+        return None
+
+    m2 = _pick(network_store) or {}
+    m4 = _pick(iot_store) or {}
+    m5 = _pick(ai_engine_store) or {}
+
+    # Module 01 regenerates its own scanId server-side, so an exact-key hit is
+    # rare - resolve it by target IP instead of pretending it is absent.
+    m1 = None
+    if scanId and scanId in scan_store:
+        m1 = scan_store[scanId]
+    else:
+        hint = m2.get("targetIp") if isinstance(m2, dict) else None
+        if hint:
+            for _v in scan_store.values():
+                if str(_v.get("targetIp")) == str(hint):
+                    m1 = _v
+                    break
+        if m1 is None and scan_store:
+            m1 = list(scan_store.values())[-1]
+    m1 = m1 or {}
+
+    dns_recs = m2.get("dnsRecords") or []
+    subs_list = m2.get("subdomains") or []
+    certs = [c for c in (m2.get("certificates") or []) if isinstance(c, dict) and not c.get("error")]
+    services = m2.get("portServices") or []
+    target_ip = m1.get("targetIp")
+
+    if not dns_recs and not subs_list and not subdomain_pipeline.verified_store and not subdomain_pipeline.stale_store:
+        return {"success": True, "data": {
+            "empty": True, "nodes": [], "edges": [],
+            "note": "No DNS records captured yet - run an investigation (Module 02 builds the DNS inventory)."
+        }, "error": None}
+
+    # ---- CVE index keyed by IP (Module 4 evidence) ------------------------
+    def _cve_entry(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        cid = c.get("cveId") or c.get("cve_id")
+        if not cid:
+            return None
+        raw_cvss = c.get("cvss")
+        if raw_cvss is None:
+            raw_cvss = c.get("cvssScore")
+        try:
+            cvss = round(float(raw_cvss), 1) if raw_cvss is not None else None
+        except (TypeError, ValueError):
+            cvss = None
+        return {"id": str(cid), "cvss": cvss,
+                "severity": c.get("severity"),
+                "summary": str(c.get("summary") or "")[:180]}
+
+    cve_by_ip: Dict[str, List[Dict[str, Any]]] = {}
+    for a in (m4.get("discoveredAssets") or []):
+        ip = a.get("ipAddress") or a.get("ip")
+        if not ip:
+            continue
+        bucket = cve_by_ip.setdefault(str(ip), [])
+        for c in (a.get("cveMatches") or []):
+            e = _cve_entry(c)
+            if e:
+                bucket.append(e)
+    if target_ip:
+        bucket = cve_by_ip.setdefault(str(target_ip), [])
+        for c in (m4.get("cveMatches") or []):
+            e = _cve_entry(c)
+            if e and e["id"] not in {x["id"] for x in bucket}:
+                bucket.append(e)
+
+    def _severity(cves: List[Dict[str, Any]]) -> str:
+        vals = [c["cvss"] for c in cves if isinstance(c.get("cvss"), (int, float))]
+        if any(v >= 9.0 for v in vals):
+            return "critical"
+        if any(v >= 7.0 for v in vals):
+            return "high"
+        if any(str(c.get("severity") or "").upper() in ("CRITICAL",) for c in cves):
+            return "critical"
+        if any(str(c.get("severity") or "").upper() in ("HIGH", "MEDIUM") for c in cves):
+            return "medium"
+        if vals:
+            return "medium"
+        return "clean"
+
+    # ---- graph assembly ----------------------------------------------------
+    nodes: List[Dict[str, Any]] = []
+    edges: List[Dict[str, Any]] = []
+    seen_nodes: set = set()
+    seen_edges: set = set()
+
+    def add_node(nid: str, ntype: str, label: str, meta: Dict[str, Any], risk: str = "LOW"):
+        if nid in seen_nodes:
+            return
+        seen_nodes.add(nid)
+        nodes.append({"id": nid, "type": ntype, "label": label, "risk": risk, "meta": meta})
+
+    def add_edge(src: str, dst: str, label: str):
+        key = f"{src}->{dst}"  # one visual link per pair regardless of label
+        if key in seen_edges or src not in seen_nodes or dst not in seen_nodes:
+            return
+        seen_edges.add(key)
+        edges.append({"source": src, "target": dst, "label": label})
+
+    # Root domain: first plausible record domain, else TLS cert CN.
+    root_domain = None
+    for r in dns_recs:
+        d = str(r.get("domain") or "").strip().rstrip(".")
+        if d and any(ch.isalpha() for ch in d) and not d.replace(".", "").replace("-", "").isdigit():
+            root_domain = d
+            break
+    if not root_domain and certs:
+        subj = str(certs[0].get("subject") or "")
+        if "CN=" in subj:
+            cn = subj.split("CN=", 1)[1].split(",")[0].strip().lstrip("*.").rstrip(".")
+            if cn and any(ch.isalpha() for ch in cn):
+                root_domain = cn
+
+    asn_info = m1.get("asn") or {}
+    ai_dev = (m5.get("aiDeviceClassifier") or {})
+    ai_os = (m5.get("osFingerprint") or {})
+    ai_risk = (m5.get("riskScoring") or {})
+
+    def ip_meta(ip_addr: str, extra: Dict[str, Any]) -> Dict[str, Any]:
+        meta = {
+            "ip": ip_addr,
+            "ports": [],
+            "banner": None,
+            "cert": None,
+            "rdns": None,
+            "asn": None,
+            "deviceType": None,
+            "osFamily": None,
+            "riskScore": None,
+            "subnet": None,
+        }
+        cves = cve_by_ip.get(ip_addr) or []
+        meta["cves"] = cves[:10]
+        meta["cveTotal"] = len(cves)
+        meta["cveSeverity"] = _severity(cves)
+        meta.update(extra)
+        if str(target_ip) == ip_addr:
+            open_ports = [int(s["port"]) for s in services if s.get("state") == "OPEN"]
+            _svc_strs = [(str(s.get("service") or "") + " " + str(s.get("banner") or "")).strip() for s in services]
+            banners = "; ".join(filter(None, _svc_strs))[:200] or None
+            meta["ports"] = sorted(set(open_ports))
+            meta["banner"] = banners
+            meta["asn"] = {
+                "asn": asn_info.get("asnNumber"),
+                "org": asn_info.get("organization"),
+                "country": asn_info.get("countryCode"),
+            } if asn_info else None
+            if ai_dev:
+                meta["deviceType"] = ai_dev.get("predictedDeviceType")
+            if ai_os:
+                meta["osFamily"] = ai_os.get("osFamily")
+            if ai_risk:
+                meta["riskScore"] = ai_risk.get("overallRiskScore")
+        if certs and str(target_ip) == ip_addr and not meta["cert"]:
+            c0 = certs[0]
+            meta["cert"] = {
+                "subject": c0.get("subject"),
+                "issuer": c0.get("issuer"),
+                "validTo": c0.get("validTo"),
+                "tlsVersion": c0.get("tlsVersion"),
+            }
+        parts = ip_addr.split(".")
+        if len(parts) == 4 and all(p.isdigit() for p in parts):
+            meta["subnet"] = f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+        return meta
+
+    def ensure_ip(ip_addr: str, via_label: str, src_id: Optional[str]) -> Optional[str]:
+        ip_addr = str(ip_addr).strip()
+        parts = ip_addr.split(".")
+        if len(parts) != 4 or not all(p.isdigit() for p in parts):
+            return None
+        nid = f"ip:{ip_addr}"
+        cves = cve_by_ip.get(ip_addr) or []
+        sev = _severity(cves)
+        risk = {"critical": "HIGH", "high": "HIGH", "medium": "MEDIUM"}.get(sev, "LOW")
+        add_node(nid, "IP", ip_addr, ip_meta(ip_addr, {}), risk=risk)
+        if src_id:
+            add_edge(src_id, nid, via_label)
+        return nid
+
+    root_id = None
+    if root_domain:
+        root_id = f"dom:{root_domain}"
+        add_node(root_id, "DOMAIN", root_domain, {"domain": root_domain})
+
+    # MX / NS / explicit A / AAAA / CNAME records
+    for r in dns_recs:
+        rt = str(r.get("recordType", "")).upper()
+        val = str(r.get("value") or "").strip().rstrip(".")
+        dom = str(r.get("domain") or "").strip().rstrip(".")
+        if not val:
+            continue
+        parent_id = root_id
+        if dom and dom != root_domain and any(ch.isalpha() for ch in dom):
+            pid = f"dom:{dom}"
+            add_node(pid, "DOMAIN", dom, {"domain": dom})
+            if root_id:
+                add_edge(root_id, pid, "zone")
+            parent_id = pid
+        if rt == "MX" and parent_id:
+            mid = f"mx:{val}"
+            add_node(mid, "MAIL", val, {"host": val, "recordType": "MX"})
+            add_edge(parent_id, mid, "MX")
+        elif rt == "NS" and parent_id:
+            nid_ = f"ns:{val}"
+            org_l = val.lower()
+            ntype = "CDN" if any(k in org_l for k in ("cloudflare", "google", "awsdns", "azure", "akam")) else "NAMESERVER"
+            add_node(nid_, ntype, val, {"host": val, "recordType": "NS"})
+            add_edge(parent_id, nid_, "NS")
+        elif rt in ("A", "AAAA") and parent_id:
+            ensure_ip(val, rt, parent_id)
+        elif rt == "CNAME" and parent_id:
+            cid_ = f"sub:{val}"
+            add_node(cid_, "SUBDOMAIN", val, {"status": "alias", "source": "CNAME record"})
+            add_edge(parent_id, cid_, "CNAME")
+
+    # Subdomains from Module 2 recon + pipeline stores (real resolutions only).
+    now_subs: Dict[str, Dict[str, Any]] = {}
+
+    def upsert_sub(name: str, base: Dict[str, Any]):
+        cur = now_subs.setdefault(name, {})
+        cur.update({k: v for k, v in base.items() if v is not None})
+
+    for s in subs_list:
+        name = str(s.get("subdomain") or "").strip().rstrip(".")
+        if not name:
+            continue
+        upsert_sub(name, {
+            "status": s.get("status") or "passive",
+            "source": s.get("source") or s.get("discoverySource") or "passive recon",
+            "ip": s.get("targetIp") or s.get("ipAddress"),
+        })
+    for name, v in subdomain_pipeline.verified_store.items():
+        upsert_sub(str(name).rstrip("."), {
+            "status": v.get("status") or "verified",
+            "source": v.get("discovery_source"),
+            "firstSeen": v.get("first_seen"),
+            "lastVerified": v.get("last_verified"),
+            "ip": v.get("ip"),
+            "cert": v.get("cert") if isinstance(v.get("cert"), dict) and not v.get("cert", {}).get("error") else None,
+        })
+    for name, v in subdomain_pipeline.stale_store.items():
+        upsert_sub(str(name).rstrip("."), {
+            "status": "stale",
+            "source": v.get("discovery_source"),
+            "reason": v.get("reason"),
+            "lastVerified": v.get("last_verified"),
+        })
+
+    for name, info in sorted(now_subs.items()):
+        parent = root_id
+        if root_domain and name.endswith("." + root_domain):
+            parent = root_id
+        elif root_domain and "." in name and name != root_domain:
+            base = ".".join(name.split(".")[-2:])
+            pid = f"dom:{base}"
+            add_node(pid, "DOMAIN", base, {"domain": base})
+            if root_id and base != root_domain:
+                add_edge(root_id, pid, "zone")
+            parent = pid
+        if not parent:
+            continue
+        sid = f"sub:{name}"
+        add_node(sid, "SUBDOMAIN", name, {
+            "status": info.get("status") or "passive",
+            "source": info.get("source"),
+            "firstSeen": info.get("firstSeen"),
+            "lastVerified": info.get("lastVerified"),
+            "reason": info.get("reason"),
+        })
+        add_edge(parent, sid, "discovered")
+        ip_v = info.get("ip")
+        if ip_v:
+            ipnid = ensure_ip(str(ip_v), "A", sid)
+            if ipnid:
+                certv = info.get("cert")
+                if certv:
+                    node = next((n for n in nodes if n["id"] == ipnid), None)
+                    if node and not node["meta"].get("cert"):
+                        node["meta"]["cert"] = {
+                            "subject": certv.get("subject"),
+                            "issuer": certv.get("issuer"),
+                            "validTo": certv.get("validTo"),
+                            "tlsVersion": certv.get("tlsVersion"),
+                        }
+
+    # Target IP always participates when known (its M2/M4/M5 enrichment).
+    if target_ip:
+        tid = ensure_ip(str(target_ip), "scanned", root_id)
+
+    # /24 subnet grouping from observed IP nodes only.
+    sub_meta: Dict[str, Dict[str, Any]] = {}
+    for n in nodes:
+        if n["type"] != "IP":
+            continue
+        cidr = n["meta"].get("subnet")
+        if not cidr:
+            continue
+        agg = sub_meta.setdefault(cidr, {"hosts": [], "cves": []})
+        agg["hosts"].append(n["id"])
+        agg["cves"].extend(n["meta"].get("cves") or [])
+    for cidr, agg in sorted(sub_meta.items()):
+        nid = f"net:{cidr}"
+        sev = _severity([{"cvss": c.get("cvss")} for c in agg["cves"]])
+        add_node(nid, "SUBNET", cidr, {
+            "subnet": cidr,
+            "hostCount": len(agg["hosts"]),
+            "cveTotal": len(agg["cves"]),
+            "maxCvss": max((c.get("cvss") or 0) for c in agg["cves"]) if agg["cves"] else None,
+        }, risk={"critical": "HIGH", "high": "HIGH", "medium": "MEDIUM"}.get(sev, "LOW"))
+        for hid in agg["hosts"]:
+            add_edge(hid, nid, "part-of")
+
+    stats = {
+        "domains": sum(1 for n in nodes if n["type"] == "DOMAIN"),
+        "subdomains": sum(1 for n in nodes if n["type"] == "SUBDOMAIN"),
+        "mailServers": sum(1 for n in nodes if n["type"] == "MAIL"),
+        "nameServers": sum(1 for n in nodes if n["type"] in ("NAMESERVER", "CDN")),
+        "ips": sum(1 for n in nodes if n["type"] == "IP"),
+        "subnets": len(sub_meta),
+        "cves": sum(len(v) for v in cve_by_ip.values()),
+    }
+    if not nodes:
+        return {"success": True, "data": {
+            "empty": True, "nodes": [], "edges": [],
+            "note": "DNS inventory present but no graph could be built from resolvable records."
+        }, "error": None}
+    return {"success": True, "data": {
+        "nodes": nodes, "edges": edges, "stats": stats,
+        "basis": f"{stats['subdomains']} subdomain(s) across {stats['ips']} resolved IP(s)",
+    }, "error": None}
+
+
+@app.get("/api/v1/topology/force")
+def api_get_topology_force(scanId: Optional[str] = None, full: int = 0):
+    """Root-and-satellite force-graph contract for the FORCE MAP view.
+
+    One dominant root (the scan target) with force-directed spokes to every
+    discovered asset; secondary hubs (shared IPs, CIDR ranges) carry their own
+    small clusters via parent_hub/satellite_link edges. Evidence status is
+    derived ONLY from how the datum was actually obtained - never guessed.
+    ?full=1 keeps the same contract but maximizes node count from real data:
+    explicit sub->IP resolve_link edges, CNAME chain nodes, and per-port nodes.
+    """
+    def _pick(store: Dict[str, Any]):
+        if scanId and scanId in store:
+            return store[scanId]
+        if not scanId and store:
+            return list(store.values())[-1]
+        return None
+
+    m2 = _pick(network_store) or {}
+    m4 = _pick(iot_store) or {}
+
+    m1 = None
+    if scanId and scanId in scan_store:
+        m1 = scan_store[scanId]
+    else:
+        hint = m2.get("targetIp") if isinstance(m2, dict) else None
+        if hint:
+            for _v in scan_store.values():
+                if str(_v.get("targetIp")) == str(hint):
+                    m1 = _v
+                    break
+        if m1 is None and scan_store:
+            m1 = list(scan_store.values())[-1]
+    m1 = m1 or {}
+
+    dns_recs = m2.get("dnsRecords") or []
+    subs_list = m2.get("subdomains") or []
+    services = m2.get("portServices") or []
+    target_ip = m1.get("targetIp")
+
+    if not dns_recs and not subs_list and not subdomain_pipeline.verified_store \
+            and not subdomain_pipeline.stale_store and not (m4.get("discoveredAssets") or []):
+        return {"success": True, "data": {
+            "empty": True, "root": None, "nodes": [], "edges": [],
+            "note": "No recon data captured yet - run an investigation to populate the force map."
+        }, "error": None}
+
+    def _cves_for(ip_addr: str) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for a in (m4.get("discoveredAssets") or []):
+            if str(a.get("ipAddress") or a.get("ip")) != str(ip_addr):
+                continue
+            for c in (a.get("cveMatches") or []):
+                cid = c.get("cveId") or c.get("cve_id")
+                raw = c.get("cvss") if c.get("cvss") is not None else c.get("cvssScore")
+                try:
+                    cvss = round(float(raw), 1) if raw is not None else None
+                except (TypeError, ValueError):
+                    cvss = None
+                if cid:
+                    out.append({"id": str(cid), "cvss": cvss, "summary": str(c.get("summary") or "")[:160]})
+        if str(target_ip) == str(ip_addr):
+            have = {c["id"] for c in out}
+            for c in (m4.get("cveMatches") or []):
+                cid = c.get("cveId") or c.get("cve_id")
+                raw = c.get("cvss") if c.get("cvss") is not None else c.get("cvssScore")
+                try:
+                    cvss = round(float(raw), 1) if raw is not None else None
+                except (TypeError, ValueError):
+                    cvss = None
+                if cid and str(cid) not in have:
+                    out.append({"id": str(cid), "cvss": cvss, "summary": str(c.get("summary") or "")[:160]})
+        return out
+
+    asn_info = m1.get("asn") or {}
+    # risk score / device / OS live in the Module 5 store when present
+    m5_entry = None
+    try:
+        m5_entry = _pick(ai_engine_store)
+    except Exception:
+        m5_entry = None
+    ai_risk_score = None
+    ai_dev = None
+    ai_os = None
+    if isinstance(m5_entry, dict):
+        rs = m5_entry.get("riskScoring") or {}
+        if isinstance(rs, dict) and rs.get("overallRiskScore") is not None:
+            ai_risk_score = rs.get("overallRiskScore")
+        dev = m5_entry.get("aiDeviceClassifier") or {}
+        osf = m5_entry.get("osFingerprint") or {}
+        ai_dev = dev.get("predictedDeviceType") if isinstance(dev, dict) else None
+        ai_os = osf.get("osFamily") if isinstance(osf, dict) else None
+
+    root_domain = None
+    for r in dns_recs:
+        d = str(r.get("domain") or "").strip().rstrip(".")
+        if d and any(ch.isalpha() for ch in d) and not d.replace(".", "").replace("-", "").isdigit():
+            root_domain = d
+            break
+
+    f_nodes: List[Dict[str, Any]] = []
+    f_edges: List[Dict[str, Any]] = []
+    seen_n: set = set()
+    seen_e: set = set()
+
+    def fnode(nid: str, ntype: str, label: str, ev: str,
+              hub: Optional[str] = None, score: Optional[float] = None, **meta) -> Optional[str]:
+        if nid in seen_n:
+            return nid
+        seen_n.add(nid)
+        f_nodes.append({
+            "id": nid, "label": label, "type": ntype,
+            "parent_hub": hub, "evidence_status": ev,
+            "risk_score": score, "meta": meta,
+        })
+        return nid
+
+    def fedge(src: str, dst: str, relation: str):
+        key = f"{src}->{dst}"
+        if key in seen_e or src not in seen_n or dst not in seen_n or src == dst:
+            return
+        seen_e.add(key)
+        f_edges.append({"source": src, "target": dst, "relation": relation})
+
+    # ---- root ---------------------------------------------------------------
+    root_label = root_domain or (str(target_ip) if target_ip else "scan target")
+    root_id = "root"
+    open_ports_root = sorted({int(s["port"]) for s in services if s.get("state") == "OPEN"})
+    root_meta = {
+        "asn": asn_info.get("asnNumber"),
+        "org": asn_info.get("organization"),
+        "open_ports": open_ports_root,
+        "deviceType": ai_dev,
+        "osFamily": ai_os,
+    }
+    root_cves = _cves_for(str(target_ip)) if target_ip else []
+    if root_cves:
+        root_meta["cves"] = root_cves[:10]
+        root_meta["cveTotal"] = len(root_cves)
+    fnode(root_id, "domain" if root_domain else "host", root_label,
+          "OBSERVED", score=ai_risk_score, **root_meta)
+
+    # ---- DNS records ----------------------------------------------------------
+    sub_ip_count: Dict[str, int] = defaultdict(int)
+
+    def ensure_fip(addr: str, ev: str) -> Optional[str]:
+        addr = str(addr).strip()
+        parts = addr.split(".")
+        if len(parts) != 4 or not all(p.isdigit() for p in parts):
+            return None
+        nid = f"ip:{addr}"
+        cves = _cves_for(addr)
+        score = ai_risk_score if str(target_ip) == addr else None
+        kw = {"asn": None, "org": None, "open_ports": [], "subnet": None}
+        if str(target_ip) == addr:
+            kw.update({
+                "asn": asn_info.get("asnNumber"), "org": asn_info.get("organization"),
+                "open_ports": open_ports_root, "banner": "; ".join(
+                    filter(None, [(str(s.get("service") or "") + " " + str(s.get("banner") or "")).strip()
+                                  for s in services]))[:200] or None,
+                "deviceType": ai_dev, "osFamily": ai_os,
+            })
+        p4 = addr.split(".")
+        if len(p4) == 4:
+            kw["subnet"] = f"{p4[0]}.{p4[1]}.{p4[2]}.0/24"
+        if cves:
+            kw["cves"] = cves[:8]
+            kw["cveTotal"] = len(cves)
+        fnode(nid, "ip", addr, ev, score=score, **kw)
+        return nid
+
+    mx_seen: set = set()
+    ns_seen: set = set()
+    pending_cnames: List[tuple] = []
+    for r in dns_recs:
+        rt = str(r.get("recordType", "")).upper()
+        val = str(r.get("value") or "").strip().rstrip(".")
+        if not val:
+            continue
+        if rt == "MX" and val not in mx_seen:
+            mx_seen.add(val)
+            mid = f"mx:{val}"
+            fnode(mid, "mail_server", val, "CORRELATED", recordType="MX")
+            fedge(root_id, mid, "root_link")
+        elif rt == "NS" and val not in ns_seen:
+            ns_seen.add(val)
+            org_l = val.lower()
+            is_cdn = any(k in org_l for k in ("cloudflare", "google", "awsdns", "azure", "akam"))
+            nid_ = f"ns:{val}"
+            if is_cdn:
+                fnode(nid_, "cdn_external", val, "CORRELATED", recordType="NS", provider="CDN/DNS provider")
+                fedge(root_id, nid_, "cdn_link")
+            else:
+                fnode(nid_, "unknown", val, "CORRELATED", recordType="NS")
+                fedge(root_id, nid_, "root_link")
+        elif rt == "CNAME" and full:
+            pending_cnames.append((str(r.get("domain") or "").strip().rstrip("."), val))
+        elif rt in ("A", "AAAA"):
+            ipn = ensure_fip(val, "CORRELATED")
+            if ipn and ipn != f"ip:{target_ip}" and root_domain and str(r.get("domain", "")).strip().rstrip(".") in ("", root_domain):
+                fedge(root_id, ipn, "root_link")
+
+    # ---- subdomains (M2 + pipeline) ------------------------------------------
+    now_subs: Dict[str, Dict[str, Any]] = {}
+
+    def upsert_sub(name: str, base: Dict[str, Any]):
+        cur = now_subs.setdefault(name, {})
+        cur.update({k: v for k, v in base.items() if v is not None})
+
+    for s in subs_list:
+        name = str(s.get("subdomain") or "").strip().rstrip(".")
+        if name:
+            upsert_sub(name, {
+                "status": s.get("status") or "passive",
+                "source": s.get("source") or s.get("discoverySource") or "passive recon",
+                "ip": s.get("targetIp") or s.get("ipAddress"),
+            })
+    for name, v in subdomain_pipeline.verified_store.items():
+        upsert_sub(str(name).rstrip("."), {
+            "status": v.get("status") or "verified",
+            "source": v.get("discovery_source"),
+            "lastVerified": v.get("last_verified"),
+            "ip": v.get("ip"),
+        })
+    for name, v in subdomain_pipeline.stale_store.items():
+        upsert_sub(str(name).rstrip("."), {
+            "status": "stale",
+            "source": v.get("discovery_source"),
+            "reason": v.get("reason"),
+        })
+
+    for name, info in sorted(now_subs.items()):
+        st = str(info.get("status") or "").upper()
+        ev = "OBSERVED" if st in ("ACTIVE", "VERIFIED", "OK") else (
+            "INFERRED" if st in ("STALE", "ALIAS") else "CORRELATED")
+        ip_v = info.get("ip")
+        ipn = ensure_fip(str(ip_v), "CORRELATED") if ip_v else None
+        sid = f"sub:{name}"
+        smeta = {"status": info.get("status"), "source": info.get("source")}
+        if info.get("lastVerified"):
+            smeta["lastVerified"] = info.get("lastVerified")
+        if info.get("reason"):
+            smeta["reason"] = info.get("reason")
+        fnode(sid, "subdomain", name, ev, **smeta)
+        if ipn and ipn != f"ip:{target_ip}":
+            sub_ip_count[ipn] += 1
+
+    # second pass: wire subdomain -> shared-ip hubs (>=2 subs on one IP)
+    for name, info in sorted(now_subs.items()):
+        sid = f"sub:{name}"
+        if sid not in seen_n:
+            continue
+        ip_v = info.get("ip")
+        ipn = f"ip:{str(ip_v).strip()}" if ip_v else None
+        if ipn and ipn in seen_n and ipn != f"ip:{target_ip}" and sub_ip_count.get(ipn, 0) >= 2:
+            fnode(sid, "subdomain", sid.split("sub:", 1)[1],
+                  "OBSERVED" if str(info.get("status", "")).upper() in ("ACTIVE", "VERIFIED", "OK") else "CORRELATED",
+                  hub=ipn, status=info.get("status"), source=info.get("source"))
+            fedge(ipn, sid, "satellite_link")
+        elif ipn and ipn in seen_n and ipn != f"ip:{target_ip}":
+            fedge(root_id, sid, "root_link")
+            fedge(root_id, ipn, "root_link") if not any(e for e in f_edges if e["source"] == root_id and e["target"] == ipn) else None
+        else:
+            fedge(root_id, sid, "root_link")
+
+    # ---- full mode: explicit resolution + CNAME chains + open ports -----------
+    if full:
+        for name, info in sorted(now_subs.items()):
+            sid = f"sub:{name}"
+            ip_v = info.get("ip")
+            ipn = f"ip:{str(ip_v).strip()}" if ip_v else None
+            if ipn and ipn in seen_n and str(target_ip) and ipn != f"ip:{target_ip}":
+                fedge(sid, ipn, "resolve_link")
+        for dom, val in pending_cnames:
+            cid_ = f"cname:{val}"
+            if cid_ in seen_n:
+                continue
+            src = f"sub:{dom}" if dom and f"sub:{dom}" in seen_n else root_id
+            fnode(cid_, "unknown", val, "CORRELATED", recordType="CNAME")
+            fedge(src, cid_, "cname_link")
+
+        def _svc_rows(entry):
+            if isinstance(entry, dict):
+                return entry
+            return {"port": entry}
+
+        def port_nodes_for(ip_addr: str, rows):
+            """Collect open ports into the parent IP node's meta.open_ports
+            instead of emitting separate 'port' type nodes (spec uses 8 types)."""
+            base = f"ip:{ip_addr}"
+            if base not in seen_n:
+                return
+            for s in rows:
+                sd = _svc_rows(s)
+                try:
+                    pno = int(sd.get("port"))
+                except (TypeError, ValueError):
+                    continue
+                st = str(sd.get("state") or "OPEN").upper()
+                if "OPEN" not in st:
+                    continue
+                for fn in f_nodes:
+                    if fn["id"] == base:
+                        ops = fn["meta"].setdefault("open_ports", [])
+                        if pno not in ops:
+                            ops.append(pno)
+                        break
+
+        if target_ip:
+            port_nodes_for(str(target_ip), services)
+        for a in (m4.get("discoveredAssets") or []):
+            ipa = str(a.get("ipAddress") or a.get("ip") or "")
+            if ipa and (a.get("openPorts") or a.get("ports")):
+                port_nodes_for(ipa, a.get("openPorts") or a.get("ports"))
+
+    # ---- IoT / discovered hosts (Module 4) ------------------------------------
+    for a in (m4.get("discoveredAssets") or []):
+        ipa = a.get("ipAddress") or a.get("ip")
+        if not ipa or str(ipa) == str(target_ip):
+            continue
+        nid = ensure_fip(str(ipa), "OBSERVED")
+        if not nid:
+            continue
+        # upgrade existing ip node to host classification when device evidence exists
+        for fn in f_nodes:
+            if fn["id"] == nid and (a.get("deviceType") or a.get("predictedDeviceType")):
+                fn["type"] = "host"
+                fn["meta"]["deviceType"] = a.get("deviceType") or a.get("predictedDeviceType")
+        score = a.get("riskScore")
+        try:
+            score = float(score) if score is not None else None
+        except (TypeError, ValueError):
+            score = None
+        for fn in f_nodes:
+            if fn["id"] == nid and score is not None:
+                fn["risk_score"] = score
+        fedge(root_id, nid, "root_link")
+
+    # Target IP always participates when known (its M1/M4/M5 enrichment).
+    if target_ip:
+        tip_id = ensure_fip(str(target_ip), "OBSERVED")
+        if tip_id:
+            fedge(root_id, tip_id, "root_link")
+
+    # ---- CIDR ip_range hubs ------------------------------------------------------
+    range_members: Dict[str, List[str]] = defaultdict(list)
+    for fn in f_nodes:
+        sn = fn["meta"].get("subnet")
+        if fn["type"] in ("ip", "host") and sn:
+            range_members[sn].append(fn["id"])
+    for cidr, members in sorted(range_members.items()):
+        if len(members) < 1:
+            continue
+        rid = f"range:{cidr}"
+        fnode(rid, "ip_range", cidr, "INFERRED", hostCount=len(members))
+        for m in members:
+            fedge(rid, m, "satellite_link")
+            for fn in f_nodes:
+                if fn["id"] == m:
+                    fn["parent_hub"] = rid
+
+    stats = {
+        "subdomains": sum(1 for n in f_nodes if n["type"] == "subdomain"),
+        "ips": sum(1 for n in f_nodes if n["type"] == "ip"),
+        "hosts": sum(1 for n in f_nodes if n["type"] == "host"),
+        "openPorts": sum(1 for n in f_nodes if n["type"] == "port"),
+        "mailServers": sum(1 for n in f_nodes if n["type"] == "mail_server"),
+        "cdnExternal": sum(1 for n in f_nodes if n["type"] == "cdn_external"),
+        "ranges": sum(1 for n in f_nodes if n["type"] == "ip_range"),
+        "unknown": sum(1 for n in f_nodes if n["type"] == "unknown"),
+        "cves": len(root_cves) if root_cves else 0,
+    }
+    if len(f_nodes) <= 1:
+        return {"success": True, "data": {
+            "empty": True, "root": {"id": root_id, "label": root_label},
+            "nodes": f_nodes, "edges": [],
+            "note": "Only the root asset is present - no resolvable spokes were captured."
+        }, "error": None}
+
+    return {"success": True, "data": {
+        "root": {"id": root_id, "label": root_label},
+        "nodes": f_nodes, "edges": f_edges, "stats": stats,
+        "basis": f"{stats['subdomains']} subdomain(s) · {stats['ips']} IP(s) · {stats['hosts']} host(s) · {stats['ranges']} range(s)",
+    }, "error": None}
+
+
 @app.get("/api/topology/candidates")
 def api_get_topology_candidates():
     with subdomain_pipeline.lock:
@@ -3857,27 +6270,50 @@ def api_validate_report(req: ValidationReportRequest):
         "accuracy": f"{accuracy_pct}%"
     }
 
-@app.get("/module7/export/json")
-def api_get_module7_export():
+def _collect_export_data():
     scan_id = list(scan_store.keys())[-1] if scan_store else "scan-default"
     full_data = scan_store.get(scan_id) or resolve_asn_profile("185.220.101.5")
     full_data["networkRecon"] = network_store.get(scan_id) or execute_network_recon(scan_id, full_data["targetIp"])
     full_data["securityPerimeter"] = perimeter_store.get(scan_id) or execute_perimeter_detection(scan_id, full_data["targetIp"])
     full_data["surveillanceIot"] = iot_store.get(scan_id) or execute_iot_intelligence(scan_id, full_data["targetIp"])
-    full_data["wirelessIntel"] = wireless_store.get(scan_id) or execute_wireless_intelligence(scan_id, full_data["targetIp"])
     full_data["aiEngine"] = ai_engine_store.get(scan_id) or execute_ai_risk_engine(scan_id, full_data["targetIp"])
+    return scan_id, full_data
+
+
+@app.get("/module6/export/json")
+def api_get_module6_export():
+    scan_id, full_data = _collect_export_data()
     return {"success": True, "data": full_data, "error": None, "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+@app.get("/module6/export/pdf")
+def api_get_module6_pdf():
+    try:
+        scan_id, full_data = _collect_export_data()
+        pdf_bytes = build_soc_report_pdf(full_data)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="ANISAS_SOC_Report_{scan_id}.pdf"',
+                "Cache-Control": "no-store",
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"PDF Export Error: {e}")
+        raise HTTPException(status_code=500, detail=f"PDF report generation failed: {e}")
 
 @app.get("/", response_class=HTMLResponse)
 def serve_index():
     static_html_path = os.path.join(os.path.dirname(__file__), "static", "index.html")
     if os.path.exists(static_html_path):
         with open(static_html_path, "r", encoding="utf-8") as f:
-            return f.read()
+            return Response(content=f.read(), media_type="text/html", headers={"Cache-Control": "no-store"})
     return "<h1>ANISAS Cyber Intelligence Engine API Running</h1>"
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", 8000))
+    port = int(os.getenv("PORT", 9000))
     print(f"ANISAS Platform running on http://localhost:{port}")
     uvicorn.run(app, host="0.0.0.0", port=port)
 

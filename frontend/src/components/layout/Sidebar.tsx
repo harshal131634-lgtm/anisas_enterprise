@@ -4,7 +4,6 @@ import {
   Network, 
   Lock, 
   Cpu, 
-  Wifi, 
   BrainCircuit, 
   LayoutDashboard, 
   History,
@@ -23,8 +22,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab }) => 
     { id: 'module2', name: 'Module 02: Network Recon', icon: Network, disabled: false },
     { id: 'module3', name: 'Module 03: Security Perimeter', icon: Lock, disabled: true },
     { id: 'module4', name: 'Module 04: IoT & Surveillance', icon: Cpu, disabled: true },
-    { id: 'module5', name: 'Module 05: Wireless Intel', icon: Wifi, disabled: true },
-    { id: 'module6', name: 'Module 06: AI Risk Engine', icon: BrainCircuit, disabled: true },
+    { id: 'module5', name: 'Module 05: AI Risk Engine', icon: BrainCircuit, disabled: true },
     { id: 'history', name: 'Scan History', icon: History },
   ];
 

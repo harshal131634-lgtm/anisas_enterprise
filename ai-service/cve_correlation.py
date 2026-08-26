@@ -42,14 +42,16 @@ def correlate_cves(hardware_vendor: Optional[str], product: Optional[str], firmw
     
     # 1. Shodan CVEDB API Lookup
     try:
-        shodan_cve_res = requests.get(f"https://cvedb.shodan.io/cves?product={product.lower()}", timeout=3.0)
+        shodan_cve_res = requests.get(f"https://cvedb.shodan.io/cves?query={product.lower()}", timeout=3.0)
         if shodan_cve_res.status_code == 200:
             cve_data = shodan_cve_res.json()
             cve_items = cve_data.get("cves", [])
             for c_item in cve_items[:5]:
+                cvss_val = c_item.get("cvss") or 0
+                sev = "CRITICAL" if cvss_val >= 9.0 else ("HIGH" if cvss_val >= 7.0 else ("MEDIUM" if cvss_val >= 4.0 else "LOW"))
                 result["vulnerabilities"].append({
                     "cve_id": c_item.get("cve_id"),
-                    "severity": "CRITICAL" if (c_item.get("cvss") or 0) >= 9.0 else "HIGH",
+                    "severity": sev,
                     "cvss_score": c_item.get("cvss", 7.5),
                     "epss": c_item.get("epss", 0.0),
                     "kev": c_item.get("kev", False),

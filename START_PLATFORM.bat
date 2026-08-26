@@ -12,9 +12,9 @@ if exist ai-service (
 echo [1/2] Checking & Installing Python dependencies...
 python -m pip install -r requirements.txt --quiet --no-warn-script-location
 
-echo [2/2] Starting ANISAS SOC Platform on http://localhost:8000 ...
+echo [2/2] Starting ANISAS SOC Platform on http://localhost:9000 ...
 echo.
-start "" "http://localhost:8000"
+start "" "http://localhost:9000"
 python main.py
 
 pause

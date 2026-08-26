@@ -1,5 +1,5 @@
 import React from 'react';
-import { Shield, Network, Lock, Eye, Wifi, Cpu, Layers, Check } from 'lucide-react';
+import { Shield, Network, Lock, Eye, Cpu, Layers, Check } from 'lucide-react';
 
 export default function Sidebar({ activeTab, onTabChange }) {
   const items = [
@@ -7,9 +7,8 @@ export default function Sidebar({ activeTab, onTabChange }) {
     { id: 'module2', label: 'Module 02: Network Recon', icon: Network, color: 'blue' },
     { id: 'module3', label: 'Module 03: Security Perimeter', icon: Lock, color: 'emerald' },
     { id: 'module4', label: 'Module 04: IoT & Surveillance', icon: Eye, color: 'amber' },
-    { id: 'module5', label: 'Module 05: Wireless Intel', icon: Wifi, color: 'purple' },
-    { id: 'module6', label: 'Module 06: AI Risk Engine', icon: Cpu, color: 'purple' },
-    { id: 'module7', label: 'Module 07: Unified SOC', icon: Layers, color: 'teal' },
+    { id: 'module5', label: 'Module 05: AI Risk Engine', icon: Cpu, color: 'purple' },
+    { id: 'module6', label: 'Module 06: Unified SOC', icon: Layers, color: 'teal' },
   ];
 
   return (

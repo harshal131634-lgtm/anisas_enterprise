@@ -288,7 +288,7 @@ def resolve_network_owner_structured(ip_str: str) -> dict:
 
     # Tier 1: IP-API (Instant, accurate ISP/Cloud Organization)
     try:
-        res = requests.get(f"http://ip-api.com/json/{clean_ip}", timeout=3.0)
+        res = requests.get(f"http://ip-api.com/json/{clean_ip}", timeout=2.0)
         if res.status_code == 200:
             data = res.json()
             if data.get("status") == "success":
@@ -300,7 +300,7 @@ def resolve_network_owner_structured(ip_str: str) -> dict:
 
     # Tier 2: RDAP Registry Lookup
     try:
-        res = requests.get(f"https://rdap.org/ip/{clean_ip}", timeout=3.0)
+        res = requests.get(f"https://rdap.org/ip/{clean_ip}", timeout=2.0)
         if res.status_code == 200:
             data = res.json()
             net_name = data.get("name")
@@ -321,7 +321,7 @@ def resolve_network_owner_structured(ip_str: str) -> dict:
 
     # Tier 3: Shodan Fallback
     try:
-        res = requests.get(f"https://internetdb.shodan.io/{clean_ip}", timeout=3.0)
+        res = requests.get(f"https://internetdb.shodan.io/{clean_ip}", timeout=2.0)
         if res.status_code == 200:
             org = res.json().get("org")
             if org:
@@ -366,7 +366,8 @@ def resolve_mac_address(ip_str: str) -> Tuple[str, str]:
     # Method 2: System ARP Table Parsing Fallback
     if mac_address == "Unknown":
         try:
-            output = subprocess.check_output(["arp", "-a"], text=True, stderr=subprocess.DEVNULL)
+            _nw = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            output = subprocess.check_output(["arp", "-a"], text=True, stderr=subprocess.DEVNULL, creationflags=_nw)
             for line in output.splitlines():
                 if clean_ip in line:
                     mac_match = re.search(r'([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})', line)
@@ -418,7 +419,7 @@ class GlobalSearchScanner:
         try:
             query = f"ip:{target_ip}" if target_ip else 'port:554,80,443 "RTSP" OR "ONVIF"'
             url = f"https://api.shodan.io/shodan/host/search?key={self.shodan_key}&query={query}"
-            res = requests.get(url, timeout=4.0)
+            res = requests.get(url, timeout=3.0)
             if res.status_code == 200:
                 matches = res.json().get("matches", [])[:limit]
                 for m in matches:
@@ -443,7 +444,7 @@ class GlobalSearchScanner:
             query = f"ip: {target_ip}" if target_ip else 'labels: "camera" OR services.http.response.html_title: "Camera"'
             url = "https://search.censys.io/api/v2/hosts/search"
             auth = (self.censys_id, self.censys_secret)
-            res = requests.get(url, auth=auth, params={"q": query, "per_page": limit}, timeout=4.0)
+            res = requests.get(url, auth=auth, params={"q": query, "per_page": limit}, timeout=3.0)
             if res.status_code == 200:
                 hits = res.json().get("result", {}).get("hits", [])
                 for hit in hits:
@@ -753,7 +754,7 @@ class NvdVulnerabilityCorrelator:
                 "resultsPerPage": 5
             }
             headers = {"User-Agent": "ANISAS-NVD-Client/2.0"}
-            res = requests.get(cls.NVD_API_URL, params=params, headers=headers, timeout=4.0)
+            res = requests.get(cls.NVD_API_URL, params=params, headers=headers, timeout=3.0)
             if res.status_code == 200:
                 data = res.json()
                 vulnerabilities = data.get("vulnerabilities", [])
@@ -806,7 +807,7 @@ class ThreatReputationEngine:
         try:
             url = f"https://www.virustotal.com/api/v3/ip_addresses/{ip.strip()}"
             headers = {"x-apikey": self.vt_key}
-            res = requests.get(url, headers=headers, timeout=4.0)
+            res = requests.get(url, headers=headers, timeout=3.0)
             if res.status_code == 200:
                 stats = res.json().get("data", {}).get("attributes", {}).get("last_analysis_stats", {})
                 malicious = stats.get("malicious", 0)
@@ -1125,13 +1126,19 @@ KNOWN_SERVICE_IPS = {
 
 
 def scan_single_target(target_ip: str) -> Dict[str, Any]:
-    """Orchestrates all discovery methods following strict trust hierarchy and reserved IP checks."""
+    """Orchestrates all discovery methods following strict trust hierarchy and reserved IP checks.
+
+    OPTIMIZED: All independent probes (network owner, RTSP, HTTP, ONVIF, VT,
+    AbuseIPDB) run in parallel via ThreadPoolExecutor. The total wall-clock
+    time is now the max of any single probe (~4s) instead of the sum (~60s)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     clean_ip = target_ip.strip()
     ip_class = classify_ip_address(clean_ip)
-    net_owner_struct = resolve_network_owner_structured(clean_ip)
 
     # Step 1: Special-Use / Reserved / Documentation Check
     if ip_class["is_special"]:
+        net_owner_struct = resolve_network_owner_structured(clean_ip)
         hw_fp = fingerprint_hardware_vendor_and_device(clean_ip, {})
         return {
             "ip": clean_ip,
@@ -1163,13 +1170,40 @@ def scan_single_target(target_ip: str) -> Dict[str, Any]:
 
     is_wan = (ip_class["category"] == IP_CATEGORY_PUBLIC)
 
-    # Step 2: Layer 2 MAC Address Resolution (Private Subnets Only)
-    mac_addr, mac_oui = resolve_mac_address(clean_ip) if not is_wan else ("N/A", "N/A")
+    # OPTIMIZED: Run all independent probes in parallel. These have no
+    # data dependencies on each other — they only need the IP address.
+    _pool = ThreadPoolExecutor(max_workers=8)
+    _futures = {}
 
-    # Step 3: Protocol Probing & Fingerprinting
-    rtsp_data = LocalNetworkProber.probe_rtsp_describe(clean_ip) or {}
-    http_data = LocalNetworkProber.probe_http_services(clean_ip) or {}
-    onvif_data = LocalNetworkProber.probe_onvif_ws_discovery(clean_ip) or {}
+    # Launch all independent probes simultaneously
+    _futures["net_owner"] = _pool.submit(resolve_network_owner_structured, clean_ip)
+    _futures["rtsp"] = _pool.submit(LocalNetworkProber.probe_rtsp_describe, clean_ip)
+    _futures["http"] = _pool.submit(LocalNetworkProber.probe_http_services, clean_ip)
+    _futures["onvif"] = _pool.submit(LocalNetworkProber.probe_onvif_ws_discovery, clean_ip)
+    if not is_wan:
+        _futures["mac"] = _pool.submit(resolve_mac_address, clean_ip)
+    _futures["vt"] = _pool.submit(ThreatReputationEngine().check_virustotal, clean_ip)
+    _futures["abuse"] = _pool.submit(ThreatReputationEngine().check_abuseipdb, clean_ip)
+
+    # Collect results (each has a per-future timeout so one slow probe
+    # doesn't block the entire scan)
+    _results = {}
+    for key, fut in _futures.items():
+        try:
+            _results[key] = fut.result(timeout=12.0)
+        except Exception:
+            _results[key] = {} if key not in ("vt", "abuse") else ("N/A" if key == "vt" else "0%")
+    _pool.shutdown(wait=False)
+
+    net_owner_struct = _results.get("net_owner", {})
+    rtsp_data = _results.get("rtsp") or {}
+    http_data = _results.get("http") or {}
+    onvif_data = _results.get("onvif") or {}
+    vt_malicious = _results.get("vt", "N/A")
+    abuse_confidence = _results.get("abuse", "0%")
+    mac_result = _results.get("mac", ("N/A", "N/A"))
+    mac_addr = mac_result[0] if isinstance(mac_result, tuple) else "N/A"
+    mac_oui = mac_result[1] if isinstance(mac_result, tuple) else "N/A"
 
     open_ports = []
     if rtsp_data: open_ports.append(554)
@@ -1196,6 +1230,8 @@ def scan_single_target(target_ip: str) -> Dict[str, Any]:
         embedded_server = http_data["server"]
 
     # Strict CVE Correlation Rule: Vendor + Model + Firmware required
+    # OPTIMIZED: This depends on hw_fp so it can't be parallelized earlier,
+    # but we already have VT/AbuseIPDB results from the parallel block above.
     if hw_fp["hardwareVendor"] != "N/A" and hw_fp["model"] != "N/A" and hw_fp["firmware"] != "N/A":
         critical_cve_count, cve_details = NvdVulnerabilityCorrelator.correlate_cves(
             hw_fp["hardwareVendor"], hw_fp["model"], hw_fp["firmware"]
@@ -1204,15 +1240,12 @@ def scan_single_target(target_ip: str) -> Dict[str, Any]:
         critical_cve_count = 0
         cve_details = ["No version-specific CVE matched (requires verified model and firmware)"]
 
-    # Threat Reputation
-    threat_engine = ThreatReputationEngine()
-    vt_malicious = threat_engine.check_virustotal(clean_ip)
-    abuse_confidence = threat_engine.check_abuseipdb(clean_ip)
-
     primary_source = hw_fp["sources"][0] if hw_fp["sources"] else "NO_HARDWARE_SIGNATURE"
-    if net_owner_struct.get("organization") and net_owner_struct["organization"] not in ["N/A", "Unknown", "Public WAN Operator"]:
-        if hw_fp["hardwareVendor"] == "N/A":
-            primary_source = "WHOIS_RDAP"
+    # STRICT SEPARATION OF CONCERNS: WHOIS/RDAP identifies the NETWORK OWNER
+    # (ISP / cloud provider), never the HARDWARE VENDOR. A missing hardware
+    # signature must never be reported as a WHOIS/RDAP vendor confirmation.
+    if hw_fp["hardwareVendor"] == "N/A":
+        primary_source = "NO_HARDWARE_SIGNATURE"
 
     category_val = KNOWN_SERVICE_IPS.get(clean_ip, ip_class["category"])
 
